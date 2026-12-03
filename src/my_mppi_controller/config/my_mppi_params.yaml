@@ -68,7 +68,7 @@ controller_server:
       # シム 0.27 s)。0.08 はサーボ単体の値で短すぎ、シムで 0.5 s 予測誤差 30 -> 13 cm(11/18 P1)。
       steer_time_constant: 0.27
       steer_rate_max: 4.0         # [rad/s]
-      steer_max: 0.30             # [rad] vehicle_params の delta_max (0.3003) 以下にする
+      steer_max: 0.380            # [rad] vehicle_params の r_min 0.60 相当: atan(0.257 / 0.60) = 0.4047 rad (23.2°)
 
       # スピード固定モード
       speed_mode: "fixed_topic"
