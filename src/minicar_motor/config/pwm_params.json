@@ -1,8 +1,8 @@
 {
   "pwm_steering": {
-    "left": 284,
+    "left": 250,
     "center": 385,
-    "right": 450
+    "right": 475
   },
   "pwm_speed": {
     "back": 500,
