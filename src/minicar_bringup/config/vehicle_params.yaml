@@ -29,7 +29,7 @@ limits:
   a_max: 2.0                # [m/s^2] 加減速とも同値
   # 実機実測 (2026-10-10): 操舵を PWM 端 (pwm_params.json の left/right) まで
   # 切って円を描かせ、半径 0.83m。
-  r_min: 0.83               # [m] 最小旋回半径
+  r_min: 0.60            # [m] 最小旋回半径
 
   # r_min から導出: delta_max = atan(wheelbase / r_min)
   #   = atan(0.257 / 0.83) = 0.3003 rad = 17.20 deg

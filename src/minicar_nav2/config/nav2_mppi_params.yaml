@@ -85,7 +85,7 @@ controller_server:
       # (0.257 / tan(0.2516) = 1.0)にしておく(test_nav2_configuration.py が確認)。
       # 注意: 1.0 m だとレースライン(最小曲率半径 0.58 m)の急コーナーは曲がれない。
       AckermannConstraints:
-        min_turning_r: 0.83
+        min_turning_r: 0.60
 
       # 初期構成では経路追従だけを評価する。CostCritic と
       # ObstaclesCritic は Costmap の障害物レイヤ追加時に同時に有効化する。
