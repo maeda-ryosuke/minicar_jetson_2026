@@ -1,10 +1,34 @@
-FROM ros:humble AS base
+# ベースは Isaac ROS 3.2 の ROS 2 Humble イメージ(CUDA・VPI・NITROS 入り)。cuVSLAM に必要。
+# BuildKit が自動で入れる TARGETARCH で、PC(amd64)と Jetson(arm64)のイメージを選ぶので、
+# どちらのマシンでも同じ Dockerfile / compose のまま build できる。
+# タグは isaac_ros_common release-3.2 の build_image_layers.sh が組み立てる名前
+# (<platform>-ros2_humble_<Dockerfile の md5>)。NGC 上にあることを確認済み。
+ARG ISAAC_ROS_TAG_AMD64=x86_64-ros2_humble_f247dd1051869171c3fc53bb35f6b907
+ARG ISAAC_ROS_TAG_ARM64=aarch64-ros2_humble_4c0c55dddd2bbcc3e8d5f9753bee634c
+ARG TARGETARCH
+# アプリ部分(src のビルド)を載せる土台。jetson は deps、replay は deps-replay(compose が指定)。
+ARG APP_BASE=deps
+
+# レイヤーの順番: 変更が少なく重いもの(ベース・apt・SDK・外部ドライバのビルド)を先に、
+# src を最後に置く。src を直して build し直しても、最後の自作パッケージのビルドだけで済む。
+#   deps        : apt / YDLidar SDK / librealsense / cuVSLAM / 外部ドライバ(/opt/ext_ws)
+#   deps-replay : deps + replay 用の RViz プラグインとフォント
+#   base        : APP_BASE + 自作パッケージ(/ws)。jetson サービスが使う
+#   replay      : base と同じ(APP_BASE=deps-replay で build する)
+FROM nvcr.io/nvidia/isaac/ros:${ISAAC_ROS_TAG_AMD64} AS isaac-amd64
+FROM nvcr.io/nvidia/isaac/ros:${ISAAC_ROS_TAG_ARM64} AS isaac-arm64
+FROM isaac-${TARGETARCH} AS deps
 
 SHELL ["/bin/bash", "-c"]
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Jetson 実機用。Gazebo / GUI / robot_localization はコンテナへ入れず、
+# Isaac のベースに入っている yarn の apt リポジトリは署名鍵が古く、apt-get update が
+# エラー(NO_PUBKEY 62D54FD4003F6525)で止まる。yarn は使わないので外す。
+RUN rm -f /etc/apt/sources.list.d/yarn.list
+
+# Gazebo / robot_localization はコンテナへ入れず、
 # ホスト上のセンサ・オドメトリ推定ノードと ROS 2 DDS で通信する。
+# Isaac のイメージに入っているパッケージも、使うものはここに明示しておく。
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         python3-numpy \
@@ -33,8 +57,10 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 # SDK と humble ドライバをコミット固定で取得する。
-# ros:humble に含まれるビルドツールを明示。既存ROS依存のキャッシュと分離する。
-RUN apt-get install -y --no-install-recommends git cmake build-essential
+# ベースに含まれるビルドツールを明示。既存ROS依存のキャッシュと分離する。
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends git cmake build-essential && \
+    rm -rf /var/lib/apt/lists/*
 ARG YDLIDAR_SDK_COMMIT=01cdda4f2b36dff2a706d0535c64228d863c7411
 ARG YDLIDAR_DRIVER_COMMIT=4ef70d3f32a85704ade0be54b214f3763b1ab3e8
 RUN git init /opt/YDLidar-SDK && \
@@ -98,9 +124,16 @@ RUN apt-get update && \
         ros-humble-nav2-amcl && \
     rm -rf /var/lib/apt/lists/*
 
-# docker compose exec の対話シェルでも ROS 2 コマンドをそのまま使えるようにする。
-# 非対話 bash は compose の BASH_ENV で同じ setup.bash を読む。
-WORKDIR /ws
+# cuVSLAM(minicar_vslam の vslam.launch.py 用)。Isaac の apt リポジトリはベースで設定済み。
+# 上のレイヤーをキャッシュのまま残すため別の RUN にする。
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        ros-humble-isaac-ros-visual-slam && \
+    rm -rf /var/lib/apt/lists/*
+
+# 外部ドライバ(C++)は src と別のワークスペース /opt/ext_ws でビルドする。
+# src を変えても、ここはキャッシュのまま再ビルドされない。
+WORKDIR /opt/ext_ws
 RUN git init src/ydlidar_ros2_driver && \
     git -C src/ydlidar_ros2_driver remote add origin https://github.com/YDLIDAR/ydlidar_ros2_driver.git && \
     git -C src/ydlidar_ros2_driver fetch --depth 1 origin ${YDLIDAR_DRIVER_COMMIT} && \
@@ -111,27 +144,41 @@ RUN git init src/realsense-ros && \
     git -C src/realsense-ros fetch --depth 1 origin ${REALSENSE_ROS_COMMIT} && \
     git -C src/realsense-ros checkout --detach FETCH_HEAD && \
     rm -rf src/realsense-ros/realsense2_description
-COPY src /ws/src
 RUN source /opt/ros/humble/setup.bash && \
-    colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release
-COPY docker/ros_setup.bash /etc/minicar/ros_setup.bash
-COPY docker/entrypoint.bash /etc/minicar/entrypoint.bash
-# ホスト→コンテナのSHM切り分け用(README「ホストのDDS設定を確認」)。
-COPY docker/fastdds_udp_only.xml /etc/minicar/fastdds_udp_only.xml
-RUN echo 'source /etc/minicar/ros_setup.bash' >> /root/.bashrc
-ENV BASH_ENV=/etc/minicar/ros_setup.bash
+    colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release && \
+    rm -rf build log
 
-ENV DEBIAN_FRONTEND=
-ENTRYPOINT ["/bin/bash", "/etc/minicar/entrypoint.bash"]
-CMD ["bash"]
-
-# PC のリプレイ専用(compose の replay サービス)。bag を再生して rviz2 で見る。
+# PC のリプレイ用(compose の replay サービス)。bag を再生して rviz2 で見る。
 # fonts-noto-cjk は rviz2 の表示名などの日本語を表示するため。
-# 実機の jetson サービスは base ステージだけをビルドするので、ここは含まない。
-FROM base AS replay
+# src より前に置き、src を変えても再インストールしない。
+FROM deps AS deps-replay
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         ros-humble-rviz2 \
         ros-humble-nav2-rviz-plugins \
         fonts-noto-cjk && \
     rm -rf /var/lib/apt/lists/*
+
+# ここから下がアプリ部分。変更の少ない設定ファイルを先に、src を最後に置く。
+FROM ${APP_BASE} AS base
+# docker compose exec の対話シェルでも ROS 2 コマンドをそのまま使えるようにする。
+# 非対話 bash は compose の BASH_ENV で同じ setup.bash を読む。
+COPY docker/ros_setup.bash /etc/minicar/ros_setup.bash
+COPY docker/entrypoint.bash /etc/minicar/entrypoint.bash
+# ホスト→コンテナのSHM切り分け用(README「ホストのDDS設定を確認」)。
+COPY docker/fastdds_udp_only.xml /etc/minicar/fastdds_udp_only.xml
+RUN echo 'source /etc/minicar/ros_setup.bash' >> /root/.bashrc
+
+WORKDIR /ws
+COPY src /ws/src
+RUN source /opt/ros/humble/setup.bash && \
+    source /opt/ext_ws/install/local_setup.bash && \
+    colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release
+# BASH_ENV は /ws/install ができてから有効にする(ビルド中の RUN で読まれないように)。
+ENV BASH_ENV=/etc/minicar/ros_setup.bash
+ENV DEBIAN_FRONTEND=
+ENTRYPOINT ["/bin/bash", "/etc/minicar/entrypoint.bash"]
+CMD ["bash"]
+
+# replay サービス用の名前。中身は base と同じで、compose が APP_BASE=deps-replay を渡す。
+FROM base AS replay

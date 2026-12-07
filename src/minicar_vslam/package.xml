@@ -1,0 +1,17 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>minicar_vslam</name>
+  <version>0.1.0</version>
+  <description>Isaac ROS cuVSLAM bringup (D455 stereo IR + IMU) for the minicar</description>
+  <maintainer email="ryosuke@users.noreply.github.com">ryosuke</maintainer>
+  <license>TODO</license>
+  <buildtool_depend>ament_python</buildtool_depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>isaac_ros_visual_slam</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>rclcpp_components</exec_depend>
+  <test_depend>python3-pytest</test_depend>
+  <test_depend>python3-yaml</test_depend>
+  <export><build_type>ament_python</build_type></export>
+</package>

@@ -4,7 +4,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      # rviz2 を含まない実機用ステージ。replay ステージは PC でだけ使う。
+      # 実機用ステージ(RViz プラグイン・日本語フォントなし)。replay は PC でだけ使う。
       target: base
     container_name: jetson_humble
 
@@ -13,13 +13,16 @@ services:
     # Fast DDS は host network の参加者を同一ホストと判定して SHM を選ぶため、
     # ホストとコンテナで IPC namespace も共有する必要がある。
     ipc: host
-    devices:
-      - "${LIDAR_DEVICE:-/dev/ttyUSB0}:/dev/ttyUSB0"
-    # PCA9685 (FaBo)。Orin Nano の I2C バスは 7。
-      - "${I2C_DEVICE:-/dev/i2c-7}:/dev/i2c-7"
-    # D455 (librealsense RSUSB backend) は libusb で /dev/bus/usb を直接開く。
-    # 抜き差しや rs-fw-update 時の再列挙に追従できるよう devices ではなく bind する。
+    # cuVSLAM (Isaac ROS) が GPU を使う。PC (nvidia-container-toolkit) でも Jetson でも同じ。
+    runtime: nvidia
+    # センサが無くてもコンテナを作れるよう devices は使わず、/dev を bind して
+    # 使ってよいデバイスの種類だけ許可する。抜き差し・再列挙にも再作成なしで追従する。
+    #   188: ttyUSB (TG30。ポートは minicar_scan/config/TG30.yaml)
+    #    89: i2c    (PCA9685 (FaBo)。Orin Nano のバスは 7)
+    #   189: USB    (D455。librealsense RSUSB backend は libusb で /dev/bus/usb を直接開く)
     device_cgroup_rules:
+      - "c 188:* rmw"
+      - "c 89:* rmw"
       - "c 189:* rmw"
 
 
@@ -30,11 +33,13 @@ services:
       ROS_LOCALHOST_ONLY: ${ROS_LOCALHOST_ONLY:-0}
       # docker compose exec jetson bash -c "..." のような非対話 bash 用。
       BASH_ENV: /etc/minicar/ros_setup.bash
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: all
 
     volumes:
       - ./maps:/maps:rw
       - ./bags:/bags:rw
-      - /dev/bus/usb:/dev/bus/usb
+      - /dev:/dev
       # モータ校正値 (pwm_params.json, motor_driver_params.yaml) をホストの src と
       # 共有する。motor_bench の save がホストへ直接書き戻し、変更はドライバ再起動で反映。
       - ./src/minicar_motor/config:/ws/install/minicar_motor/share/minicar_motor/config:rw
@@ -46,15 +51,13 @@ services:
       - ./src/minicar_raceline/config:/ws/install/minicar_raceline/share/minicar_raceline/config:ro
       - ./src/minicar_safety/config:/ws/install/minicar_safety/share/minicar_safety/config:ro
       - ./src/minicar_nav2_zone/config:/ws/install/minicar_nav2_zone/share/minicar_nav2_zone/config:ro
+      # D455 の取付TF・ドライバ設定と cuVSLAM の設定も同様。
+      - ./src/minicar_realsense/config:/ws/install/minicar_realsense/share/minicar_realsense/config:ro
+      - ./src/minicar_vslam/config:/ws/install/minicar_vslam/share/minicar_vslam/config:ro
 
-    # センサとその静的TFのみ自動起動。SLAM・MPPIは手動起動する。
-    # D455 は ENABLE_CAMERA=true のときだけ起動する(camera_mount.yaml の実測設定が必要)。
-    command:
-      - ros2
-      - launch
-      - minicar_bringup
-      - sensors.launch.py
-      - enable_camera:=${ENABLE_CAMERA:-false}
+    # 起動時には何も立ち上げない。センサは race*.launch.py / perception.launch.py が
+    # 一緒に起動するか、sensors.launch.py を exec で起動する(コマンドリスト.md)。
+    command: ["sleep", "infinity"]
     restart: unless-stopped
     stdin_open: true
     tty: true
@@ -69,9 +72,16 @@ services:
       context: .
       dockerfile: Dockerfile
       target: replay
+      args:
+        # src より前の段に RViz プラグインとフォントを入れた土台(Dockerfile の deps-replay)。
+        APP_BASE: deps-replay
     container_name: jetson_humble_replay
     profiles: [replay]
+    # ベースが Isaac ROS イメージなので、replay でも nvidia ランタイムを使う(cuVSLAM の bag 再生も可)。
+    runtime: nvidia
     environment:
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: all
       # 同じLANの実機graphと混ざらないよう、別Domainかつlocalhost限定にする。
       ROS_DOMAIN_ID: ${REPLAY_ROS_DOMAIN_ID:-42}
       ROS_LOCALHOST_ONLY: 1

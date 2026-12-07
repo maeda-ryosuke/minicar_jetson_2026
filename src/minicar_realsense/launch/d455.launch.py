@@ -1,7 +1,7 @@
 """Launch the D455 publisher and its measured base_link to camera_link TF.
 
 Topics keep the realsense-ros names (/camera/infra1/image_rect_raw, /camera/imu, ...);
-the Isaac ROS cuVSLAM container remaps them to its own inputs.
+minicar_vslam's vslam.launch.py remaps them to the cuVSLAM inputs.
 """
 
 from pathlib import Path

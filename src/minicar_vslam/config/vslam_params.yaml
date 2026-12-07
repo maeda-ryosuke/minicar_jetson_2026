@@ -1,0 +1,40 @@
+# Isaac ROS 3.2 cuVSLAM (isaac_ros_visual_slam) の設定。D455 のステレオIR + IMU。
+# 値は公式の isaac_ros_visual_slam_realsense.launch.py をもとにし、フレームを車体に合わせた。
+# vslam.launch.py が mode / map_dir / ground_constraint に応じて一部を上書きする。
+/**:
+  ros__parameters:
+    # 入力。D455 の infra1/infra2 は rectify 済み(image_rect_raw)。
+    num_cameras: 2
+    rectified_images: true
+    enable_image_denoising: false
+    # d455.yaml の IR 90 Hz に合わせた許容ジッタ(公式の RealSense 例と同じ)。
+    image_jitter_threshold_ms: 22.0
+
+    # IMU 融合。ノイズ値は公式の RealSense 例(D435i/D455 の BMI055)。
+    enable_imu_fusion: true
+    gyro_noise_density: 0.000244
+    gyro_random_walk: 0.000019393
+    accel_noise_density: 0.001862
+    accel_random_walk: 0.003
+    calibration_frequency: 200.0
+
+    # TF。cuVSLAM が map -> odom -> base_link を出す。
+    # base_link -> camera_link は minicar_realsense の取付TF(camera_mount.yaml)、
+    # camera_link -> 各光学フレームは realsense2_camera が出す。
+    map_frame: map
+    odom_frame: odom
+    base_frame: base_link
+    publish_map_to_odom_tf: true
+    publish_odom_to_base_tf: true
+    camera_optical_frames:
+      - camera_infra1_optical_frame
+      - camera_infra2_optical_frame
+    imu_frame: camera_gyro_optical_frame
+
+    # 地上を走る車なので、オドメトリを平面に拘束する(launch の ground_constraint で上書き)。
+    enable_ground_constraint_in_odometry: true
+
+    # rviz 表示用(vslam.rviz)。
+    enable_slam_visualization: true
+    enable_landmarks_view: true
+    enable_observations_view: true

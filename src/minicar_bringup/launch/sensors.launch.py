@@ -2,6 +2,13 @@
 
 SLAM用のscanフィルタはslam_*.launch.pyが起動する。bagには生/scanだけを残し、
 再生時にフィルタ条件を変えられるようにするため。
+
+compose はコンテナ起動時にこの launch を立ち上げない。race*.launch.py /
+perception.launch.py が with_sensors:=true(既定)で一緒に起動するか、単独で起動する。
+
+    ros2 launch minicar_bringup sensors.launch.py                                  # TG30 のみ
+    ros2 launch minicar_bringup sensors.launch.py enable_camera:=true              # TG30 + D455
+    ros2 launch minicar_bringup sensors.launch.py enable_lidar:=false enable_camera:=true  # D455 のみ
 """
 from pathlib import Path
 from ament_index_python.packages import get_package_share_directory
@@ -18,9 +25,14 @@ def generate_launch_description():
         Path(get_package_share_directory('minicar_realsense')) / 'launch/d455.launch.py'
     )
     return LaunchDescription([
+        # TG30 を繋いでいない PC などで D455 だけ使うときに false。
+        DeclareLaunchArgument('enable_lidar', default_value='true'),
         # D455未接続でもLiDAR系を起動できるよう既定は無効。
         DeclareLaunchArgument('enable_camera', default_value='false'),
-        IncludeLaunchDescription(PythonLaunchDescriptionSource(str(launch_file))),
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(str(launch_file)),
+            condition=IfCondition(LaunchConfiguration('enable_lidar')),
+        ),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(d455_launch_file)),
             condition=IfCondition(LaunchConfiguration('enable_camera')),

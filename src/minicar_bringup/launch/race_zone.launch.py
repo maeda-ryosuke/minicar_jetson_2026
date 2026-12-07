@@ -14,7 +14,10 @@ nav2_params_file の値は使われない。それ以外の MPPI の設定は na
 
 前提(この launch の外で起動済み):
   * ホスト: micro_ros_agent、EKF(/odometry/filtered と odom -> base_link)
-  * コンテナ: sensors.launch.py(/scan と静的 TF。compose が自動起動)
+  * コンテナ: なし。TG30 と静的 TF(sensors.launch.py)もこの launch が起動する。
+    sensors.launch.py を別に起動済みのときは with_sensors:=false にする
+    (二重に起動すると TG30 のシリアルポートを取り合う)。
+    TG30 のドライバが終了すると launch 全体(MPPI・モータ含む)が止まる。
 
     ros2 launch minicar_bringup race_zone.launch.py \\
       raceline_file:=/maps/raceline_center_gate.csv \\
@@ -35,6 +38,7 @@ from pathlib import Path
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 
@@ -65,6 +69,9 @@ def generate_launch_description():
     args = [
         ("use_sim_time", "false"),
         ("vehicle_params_file", str(bringup_config / "vehicle_params.yaml")),
+        # センサ(sensors.launch.py)。別に起動済みなら with_sensors:=false。
+        ("with_sensors", "true"),
+        ("enable_camera", "false"),
         # 自己位置推定(AMCL)
         ("map_yaml", "/maps/track_v1.yaml"),
         ("scan_params_file", str(bringup_config / "scan_filter_localization.yaml")),
@@ -98,6 +105,12 @@ def generate_launch_description():
     return LaunchDescription([
         *[DeclareLaunchArgument(name, default_value=default) for name, default in args],
 
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(
+                str(_share("minicar_bringup") / "launch" / "sensors.launch.py")),
+            launch_arguments={"enable_camera": LaunchConfiguration("enable_camera")}.items(),
+            condition=IfCondition(LaunchConfiguration("with_sensors")),
+        ),
         _include("minicar_bringup", "slam_localization_amcl.launch.py",
                  use_sim_time="use_sim_time",
                  map_yaml="map_yaml",

@@ -1,0 +1,85 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+  - Class: rviz_common/Views
+    Name: Views
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid
+      Enabled: true
+      Reference Frame: <Fixed Frame>
+      Cell Size: 1
+      Plane Cell Count: 20
+    - Class: rviz_default_plugins/TF
+      Name: TF
+      Enabled: true
+      Show Names: true
+      Show Axes: true
+      Show Arrows: false
+      Marker Scale: 0.3
+    - Class: rviz_default_plugins/Odometry
+      Name: Odometry
+      Enabled: true
+      Topic:
+        Value: /visual_slam/tracking/odometry
+      Keep: 1
+      Shape:
+        Value: Axes
+    - Class: rviz_default_plugins/Path
+      Name: SLAM path
+      Enabled: true
+      Topic:
+        Value: /visual_slam/tracking/slam_path
+      Color: 25; 255; 0
+    - Class: rviz_default_plugins/Path
+      Name: VO path
+      Enabled: false
+      Topic:
+        Value: /visual_slam/tracking/vo_path
+      Color: 255; 170; 0
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Landmarks
+      Enabled: true
+      Topic:
+        Value: /visual_slam/vis/landmarks_cloud
+      Size (m): 0.02
+      Style: Points
+      Size (Pixels): 3
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Localizer map
+      Enabled: true
+      Topic:
+        Value: /visual_slam/vis/localizer_map_cloud
+      Style: Points
+      Size (Pixels): 2
+    - Class: rviz_default_plugins/Image
+      Name: Left IR
+      Enabled: true
+      Topic:
+        Value: /camera/infra1/image_rect_raw
+        Reliability Policy: Best Effort
+  Enabled: true
+  Global Options:
+    Fixed Frame: map
+    Background Color: 48; 48; 48
+    Frame Rate: 30
+  Tools:
+    - Class: rviz_default_plugins/Interact
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Select
+    - Class: rviz_default_plugins/SetInitialPose
+      Topic:
+        Value: /initialpose
+    - Class: rviz_default_plugins/Measure
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 6
+      Target Frame: base_link
+      Pitch: 0.8
+      Yaw: 3.14
+Window Geometry:
+  Width: 1400
+  Height: 900

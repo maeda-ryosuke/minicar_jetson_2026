@@ -1,20 +1,23 @@
 # jetson_humble
 
 Jetson実機上でTG30 LiDAR、ROS 2 Humble、SLAM Toolbox、Nav2 MPPI、
-RealSense D455ドライバを動かすDocker環境(cuVSLAMは別コンテナ`~/Docker/minicar_isaac_vslam`)。
-Gazebo、`robot_localization`はコンテナに含めない。RViz2は実機用イメージ(`base`)には含めず、
-PCでbagを再生する`replay`イメージにだけ含める(§11)。
+RealSense D455ドライバ、Isaac ROS cuVSLAMを動かすDocker環境。
+ベースはIsaac ROS 3.2のROS 2 Humbleイメージで、同じDockerfile / composeのまま
+Jetson(arm64)でもNVIDIA GPU付きのPC(amd64)でもbuildできる(「cuVSLAM」の節)。
+Gazebo、`robot_localization`はコンテナに含めない。PCでbagを再生する`replay`イメージは
+画面表示用のパッケージを足したもの(§11)。
 
 このディレクトリは自己完結しており、`minicar_gazebo/`を参照しない。
 
 ## パッケージ構成
 
-`src/` 以下は colcon でビルドできる9つの `ament_python` パッケージ。
+`src/` 以下は colcon でビルドできる `ament_python` パッケージ(主なもの)。
 
 | パッケージ | 内容 |
 | --- | --- |
 | `minicar_scan` | TG30起動・設定・静的TF、SLAM用scanフィルタ |
 | `minicar_realsense` | D455ドライバと取付静的TF |
+| `minicar_vslam` | Isaac ROS cuVSLAMの起動launch・設定・RViz設定 |
 | `minicar_ftg` | FTG目標点生成と設定 |
 | `minicar_mppi` | MPPIノード、ROS非依存コア、設定、オフラインテスト |
 | `minicar_safety` | 指令監視・制限・停止・復帰と設定 |
@@ -23,12 +26,15 @@ PCでbagを再生する`replay`イメージにだけ含める(§11)。
 | `minicar_raceline` | CSVレースライン、FollowPath送信、ラップ管理 |
 | `minicar_motor` | Twistから舵角・速度・PCA9685 PWMへの変換 |
 
-Docker内では外部パッケージ `ydlidar_ros2_driver` も `/ws/src` に取得してビルドする。
-YDLidar-SDKとドライバのコミットはDockerfileで固定している。
+Docker内では外部パッケージ `ydlidar_ros2_driver` と `realsense-ros` を、`src/` とは別の
+ワークスペース `/opt/ext_ws` に取得してビルドする。
+YDLidar-SDK・librealsense・ドライバのコミットはDockerfileで固定している。
 `tg30_publisher/` は実行時・ビルド時とも不要。
 
-Docker build 時に `/ws/src` を `colcon build` し、シェル起動時に
-`/ws/install` を読み込む。コード・設定を変更したら
+Docker build 時に `src/` を `/ws/src` へコピーして `colcon build` し、シェル起動時に
+`/opt/ext_ws/install` と `/ws/install` を読み込む。Dockerfileは重い層(ベースイメージ・apt・
+SDK・外部ドライバ)を先に、`src/` を最後に置いているので、`src/` だけを変えた再ビルドは
+自作パッケージのビルドだけで済む。コード・設定を変更したら
 `docker compose up -d --build` で再ビルド・コンテナ再作成する。
 地図は `/maps`、rosbag は `/bags` に書き出し、ホストに保持する。
 
@@ -56,11 +62,7 @@ MPPIが障害物判定に使う生の `/scan` は区別する。
 
 ## D455ドライバ
 
-D455のドライバ(`realsense2_camera`)はこの`jetson`コンテナで動かし、
-Isaac ROS cuVSLAMは別リポジトリ`~/Docker/minicar_isaac_vslam`のコンテナで動かす。
-両者はhost network + host IPCのFast DDS(SHM)で画像とIMUを受け渡す。
-cuVSLAMの手順は`~/Docker/minicar_isaac_vslam/README.md`を参照。
-
+D455のドライバ(`realsense2_camera`)とIsaac ROS cuVSLAMは、どちらもこの`jetson`コンテナで動かす。
 Isaac ROS 3.2のRealSense要件に合わせ、次の組み合わせに固定している。
 
 | 項目 | バージョン |
@@ -81,27 +83,19 @@ publishするトピックはrealsense-rosの名前のまま(remapしない)。
 
 `src/minicar_realsense/config/camera_mount.yaml`に、実測した
 `base_link -> camera_link`の並進[m]とroll/pitch/yaw[rad]を設定する。
-測定後に`configured: true`へ変更して再buildする。全要素ゼロのidentityや
-未設定状態では、誤った`base_link`オドメトリを防ぐためlaunchがエラー終了する。
+測定後に`configured: true`へ変更する(configはコンテナにマウント済みなので再buildは不要)。
+全要素ゼロのidentityや未設定状態では、誤った`base_link`オドメトリを防ぐためlaunchがエラー終了する。
 
 ### 2. 接続とファームウェアを確認
 
-D455をUSB 3.xポートへ接続し、デバイスとファームウェアを確認する。
+D455をUSB 3.xポートへ接続する。ホストで`lsusb -t`を実行し、D455(`uvcvideo`)の行が
+`5000M`以上であること。`480M`ならUSB 2.0で繋がっており、帯域が足りない
+(USB 3対応と明記されたケーブルに替える。充電用のType-Cケーブルの多くはUSB 2.0のみ)。
 
 ```bash
-cd ~/Docker/jetson_humble
-./scripts/build_vslam_image.bash
-docker image inspect minicar_vslam:3.2 >/dev/null
-```
-
-### 3. VSLAMだけを起動
-
-ホストと同じDDS設定をexportし、D455をUSB 3.xポートへ接続して起動する。
-preflightはaarch64、R36.4.3、6 GB以上のRAM、RealSense ROS 4.51.1、
-librealsense 2.55.1、Isaac ROS 3.2、D455とUSB 3.x接続を検査する。
-
-```bash
-docker compose exec jetson rs-fw-update -f /maps/Signed_Image_UVC_5_13_0_50.bin
+docker compose exec jetson bash -c "rs-enumerate-devices -s"     # Firmware Version を確認
+# 5.13.0.50 でなければ更新する
+docker compose exec jetson bash -c "rs-fw-update -f /maps/Signed_Image_UVC_5_13_0_50.bin"
 ```
 
 公式推奨に従い、ホストのカーネル受信バッファを増やしておく。
@@ -112,25 +106,89 @@ sudo sysctl -w net.core.rmem_max=2147483647 net.core.rmem_default=2147483647
 
 ### 3. D455を起動
 
-`ENABLE_CAMERA=true`のときだけ`sensors.launch.py`がD455を含めて起動する。
-既定は`false`で、D455未接続でも従来どおりLiDAR系だけが起動する。
-
 ```bash
-ENABLE_CAMERA=true docker compose up -d jetson
-docker compose exec jetson ros2 topic hz /camera/infra1/image_rect_raw
-docker compose exec jetson ros2 topic hz /camera/imu
-docker compose exec jetson ros2 run tf2_ros tf2_echo base_link camera_infra1_optical_frame
+# TG30 + D455
+docker compose exec jetson bash -c "ros2 launch minicar_bringup sensors.launch.py enable_camera:=true"
+# D455 だけ(TG30 を繋いでいない PC など)
+docker compose exec jetson bash -c "ros2 launch minicar_bringup sensors.launch.py enable_lidar:=false enable_camera:=true"
+
+docker compose exec jetson bash -c "ros2 topic hz /camera/infra1/image_rect_raw"
+docker compose exec jetson bash -c "ros2 topic hz /camera/imu"
+docker compose exec jetson bash -c "ros2 run tf2_ros tf2_echo base_link camera_infra1_optical_frame"
 ```
 
 左右IRは約90 Hz、IMUは約200 Hzが目安。
 
-cuVSLAMの単独検証中は、cuVSLAMが`map -> odom -> base_link`をpublishする。
-ホスト側`robot_localization`とSLAM Toolbox、Nav2は停止しておく。
+## cuVSLAM
+
+`minicar_vslam`パッケージの`vslam.launch.py`がIsaac ROS cuVSLAM(`isaac_ros_visual_slam`)を起動し、
+D455のステレオIR + IMUから`map -> odom -> base_link`をpublishする。
+設定は`src/minicar_vslam/config/vslam_params.yaml`(コンテナにマウント済み)。
+地図はコンテナ内`/maps/vslam/<名前>`(ホストの`maps/vslam/`)に保存する。
+
+cuVSLAMを使うときは、TFの出し元が重ならないよう次を止めておく。
+
+- ホストの`robot_localization`(`odom -> base_link`)
+- SLAM Toolbox / AMCL(`map -> odom`)。race系・perceptionのlaunchとは同時に起動しない
+
+### 必要なもの
+
+- NVIDIA GPUと`nvidia`ランタイム(composeが`runtime: nvidia`を指定する)
+  - Jetson: JetPack 6.2 (R36.4.3)。`docker info | grep -i runtime`に`nvidia`が出ること
+  - PC: Ubuntu 22.04、ドライバ560以上、`nvidia-container-toolkit`。ホストで`nvidia-smi`が動くこと
+    (カーネル更新後に`nvidia-smi`が失敗する場合は、そのカーネル用の
+    `linux-modules-nvidia-<版>-<カーネル>`を入れて再起動する)
+- `nvcr.io`からIsaac ROSのベースイメージ(10 GB超)をpullできること
+- D455がUSB 3.xで接続され、取付TFを設定済みであること(上の「D455ドライバ」)
+
+### 地図作成と自己位置推定
+
+```bash
+docker compose up -d --build jetson
+
+# 地図作成(D455 も一緒に起動)。Ctrl-C で終了すると map_dir に保存する。
+docker compose exec jetson bash -c "ros2 launch minicar_vslam vslam.launch.py \
+  with_camera:=true map_dir:=/maps/vslam/track_v1"
+# 起動中に保存する場合
+docker compose exec jetson bash -c "ros2 service call /visual_slam/save_map \
+  isaac_ros_visual_slam_interfaces/srv/FilePath '{file_path: /maps/vslam/track_v1}'"
+
+# 自己位置推定。地図の原点(地図作成を始めた位置)付近から探す。
+docker compose exec jetson bash -c "ros2 launch minicar_vslam vslam.launch.py \
+  with_camera:=true mode:=localization map_dir:=/maps/vslam/track_v1"
+```
+
+D455を`sensors.launch.py`で起動済みなら`with_camera:=true`を外す。
+カメラを手で持って試すときは`ground_constraint:=false`を付ける(車載では平面に拘束する)。
+起動時に位置が見つからなければ、RVizの2D Pose Estimate(`/initialpose`)で位置を与える。
+
+確認:
+
+```bash
+docker compose exec jetson bash -c "ros2 topic hz /visual_slam/tracking/odometry"
+docker compose exec jetson bash -c "ros2 topic echo /visual_slam/status --once"
+docker compose exec jetson bash -c "ros2 run tf2_ros tf2_echo map base_link"
+```
+
+### PCで表示する
+
+`replay`コンテナのRViz2を、`jetson`コンテナと同じDomainで開く。
+PCで試すときは、LAN上の実機と混ざらないよう`ROS_LOCALHOST_ONLY=1`をexportしてから
+`jetson`を起動する(`replay`も`ROS_LOCALHOST_ONLY=1`)。
+
+```bash
+export ROS_LOCALHOST_ONLY=1
+docker compose up -d jetson
+xhost +local:
+docker compose --profile replay up -d replay
+docker compose exec -e ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0} replay bash -c \
+  "rviz2 -d \$(ros2 pkg prefix --share minicar_vslam)/rviz/vslam.rviz"
+```
 
 ## 既存TG30構成の責務
 
 以下は`jetson`サービスで従来のTG30 + SLAM Toolboxを使う場合の構成であり、
-cuVSLAM(`minicar_isaac_vslam`)の単独検証とは同時に起動しない。ROS 2通信はDockerのhost networkを使う。
+cuVSLAM(`vslam.launch.py`)とは同時に起動しない。ROS 2通信はDockerのhost networkを使う。
 TFのpublisherは次の1箇所ずつにする。
 
 ```text
@@ -173,8 +231,8 @@ Fast DDSとCyclone DDSの両方をインストールしてある。
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 ```
 
-ただしD455の画像を`minicar_isaac_vslam`コンテナ(Fast DDS)へ渡すときは、両コンテナを
-Fast DDSに揃える。RMWが違うとSHMが使えず、90 Hzのステレオ画像がUDP経由になる。
+D455の画像とcuVSLAMは同じ`jetson`コンテナ内で受け渡すため、RMWの違いの影響は受けない。
+Isaac ROSのベースイメージの既定もFast DDS(`rmw_fastrtps_cpp`)。
 
 ### ホストのノードのデータがコンテナに届かない場合(SHMの権限)
 
@@ -192,8 +250,7 @@ FASTRTPS_DEFAULT_PROFILES_FILE=/etc/minicar/fastdds_udp_only.xml \
   ros2 topic echo /imu sensor_msgs/msg/Imu --no-daemon
 ```
 
-対策: ホスト側のROS 2ノードだけUDP専用にする。コンテナ同士(cuVSLAM)はroot同士なので
-SHMのまま使える。Jetsonホストの`~/.bashrc`末尾に追記する(パスはcloneした場所に合わせる)。
+対策: ホスト側のROS 2ノードだけUDP専用にする。コンテナ(root)同士はSHMのまま使える。Jetsonホストの`~/.bashrc`末尾に追記する(パスはcloneした場所に合わせる)。
 
 ```bash
 export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
@@ -205,11 +262,11 @@ SSHセッションを開き直し、`ros2 daemon stop`の後にmicro-ROS Agent�
 
 ## 2. Buildと起動
 
-Jetson上でbuildすることで公式`ros:humble`のARM64イメージが選ばれる。
+buildしたマシンに合わせて、Isaac ROS 3.2のベースイメージ(Jetsonはaarch64、PCはx86_64)が
+自動で選ばれる。初回はベースイメージのpullとlibrealsenseのbuildに時間がかかる。
 TG30をUSB接続し、旧`tg30_publisher`とホスト側の同じLiDAR静的TFを停止しておく。
-既定のホストポートは`/dev/ttyUSB0`。異なる場合は、以下の起動前に
-`export LIDAR_DEVICE=/dev/serial/by-id/実際のデバイス名`などで指定する。
-コンテナ内では常に`/dev/ttyUSB0`へマップする。
+コンテナはホストの`/dev`をそのまま見る。TG30のポートは`src/minicar_scan/config/TG30.yaml`の
+`port`(既定`/dev/ttyUSB0`)。異なる場合は`/dev/serial/by-id/実際のデバイス名`などに書き換えて再buildする。
 
 ```bash
 cd <リポジトリのルート>
@@ -219,12 +276,17 @@ docker compose up -d
 docker compose exec jetson bash
 ```
 
-Composeは同じ`jetson`コンテナ内でTG30(生の`/scan`)と静的TFを自動起動する。
+コンテナは起動時に何も立ち上げない(センサが繋がっていなくても起動できる)。
+TG30(生の`/scan`)と静的TFは`sensors.launch.py`が起動する。`race.launch.py` /
+`race_zone.launch.py` / `perception.launch.py`は既定(`with_sensors:=true`)でこれも一緒に起動するので、
+そのまま実行すればよい。センサだけ先に確かめるときは単独で起動し、その後のlaunchには
+`with_sensors:=false`を付ける(二重に起動するとTG30のシリアルポートを取り合う)。
 SLAM用scanフィルタ(`/scan_filtered`)は`slam_mapping.launch.py`/`slam_localization.launch.py`が起動する。
-SLAM・MPPIは手動起動。`privileged`や別のLiDAR/GUIコンテナは使用しない。
+`privileged`や別のLiDAR/GUIコンテナは使用しない。
 
 ```bash
-docker compose logs -f jetson
+docker compose exec jetson bash -c "ros2 launch minicar_bringup sensors.launch.py"
+# 別の端末で
 docker compose exec jetson ros2 topic hz /scan
 docker compose exec jetson ros2 topic echo /scan --once --qos-reliability best_effort
 docker compose exec jetson ros2 run tf2_ros tf2_echo base_link laser_frame
@@ -235,11 +297,9 @@ TG30の設定は`src/minicar_scan/config/TG30.yaml`、取付TFは同ディレク
 `lidar_tf.yaml`。現在の設定は`base_link`基準でx=0.332 m、yaw=+78度（反時計回り）。
 変更後は`docker compose up -d --build`で反映する。
 
-USB未接続ならComposeのデバイス割り当てが失敗する。ポートを開けない場合は
-ドライバのログを確認する。ドライバが終了すると静的TFを含むlaunchも終了し、
-`restart: unless-stopped`により再起動する。USBの再列挙後は
-`docker compose up -d --force-recreate`でデバイスを再割り当てする。
-停止には以下の`down`を使う。
+ポートを開けない場合はドライバのログを確認する。ドライバが終了すると静的TFを含む
+launch全体が終了する(race系では MPPI・モータも止まる)。USBを抜き差ししてもコンテナの再作成は不要で、
+launchを起動し直せばよい。停止には以下の`down`を使う。
 
 コンテナを止める場合:
 
@@ -252,8 +312,9 @@ docker compose down
 コンテナ内で実行する。
 
 ```bash
-uname -m                         # aarch64
-dpkg --print-architecture        # arm64
+uname -m                         # aarch64(PC では x86_64)
+dpkg --print-architecture        # arm64(PC では amd64)
+ros2 pkg prefix isaac_ros_visual_slam
 ros2 pkg prefix slam_toolbox
 ros2 pkg prefix nav2_map_server
 ros2 pkg prefix teleop_twist_keyboard
@@ -512,6 +573,8 @@ ros2 launch kalmanfilter ekf.launch.py
 ```bash
 cd ~/workspace/workspace_2026/minicar_jetson_2026
 docker compose up -d
+docker compose exec jetson bash -c "ros2 launch minicar_bringup sensors.launch.py"
+# 別の端末で
 docker compose exec jetson ros2 topic hz /scan
 docker compose exec jetson ros2 topic hz /imu
 docker compose exec jetson ros2 topic hz /odometry/filtered
@@ -532,7 +595,7 @@ docker compose exec jetson ros2 bag record -a -o /bags/$(date +%Y%m%d_%H%M%S)
 ```
 
 保存先はコンテナ内の`/bags`(ホストの`bags/`)。`./bags`はコンテナ内の`/ws/bags`になり
-ホストに残らない。D455を起動している(`ENABLE_CAMERA=true`)ときは画像でbagが肥大化するため、
+ホストに残らない。D455を起動している(`enable_camera:=true`)ときは画像でbagが肥大化するため、
 `-x '/camera/.*'`を付けて除外する。
 
 走行は「5. SLAMで地図を作る」と同じ条件にする(0.2～0.3 m/s、複数周、最後は開始地点付近へ
