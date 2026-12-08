@@ -406,7 +406,8 @@ class SpeedController:
     === 安全側の設計 ===
 
       - 出力は [min(u_min, u_ff), u_max]。PI でブレーキ・後退は出さない
-        (後退は従来どおり後退シーケンス経由のオープンループ)
+        (後退は従来どおり後退シーケンス経由のオープンループ。
+         速すぎるときのブレーキは別クラスの SpeedBrake が受け持つ)
       - 積分項は [i_min, i_max] で頭打ち。/odom が壊れて 0 を返し続けても、
         出力は u_ff + kp*v_cmd + i_max までしか上がらない
       - 出力が上限 (または 0) に張り付いている間は、その向きへ積分しない
@@ -484,3 +485,95 @@ class SpeedController:
         self.u_i = u_i
         u = float(np.clip(u_raw, u_lo, self.u_max))
         return SpeedOutput(u=u, u_ff=u_ff, u_p=u_p, u_i=u_i, error=e, u_d=u_d)
+
+
+# ======================================================================
+# 速度ブレーキ (速度 PI の上に載せる。speed_brake: true のときだけ)
+# ======================================================================
+
+class SpeedBrake:
+    """実速度が指令より速すぎるときだけ、ESC のブレーキ (後退側の信号) を出す。
+
+        over = v_meas - v_cmd   (正 = 速すぎ)
+        over > e_on  で入る -> u = -min(u_start + kb * (over - e_off), u_max)
+        over < e_off で抜ける
+
+    === なぜ要るか ===
+
+    速度 PI の出力は [min(u_min, u_ff), u_max] で、中立より下 (ブレーキ) へ行かない。
+    スピードゾーンで 2.8 -> 1.8 m/s に指令が下がっても、出力を u_min (367 カウント) まで
+    緩めるだけで、減速は摩擦まかせ。ゾーンの置き場所は減速度 2.0 m/s^2 で計算しているが、
+    惰性でそれが出ている保証はない。
+
+    === ESC がダブルタップ式であることに依存する ===
+
+    実機の ESC は、前進のあとの 1 回目の後退信号をブレーキとして受け取り、
+    **中立を挟んだ** 2 回目で後退する (2026-11-03 に確認)。よって
+
+      - ブレーキは前進出力から直接入り、抜けたら中立を挟まずに前進出力へ戻る
+        (ノード側で、ブレーキの直後は速度 PI の前進出力 >= u_min を出す)
+      - 停止 (v_cmd -> 0) で中立が出たら、次のブレーキも前進を挟んでからになる
+      - 低速 (v_meas < v_min) ではかけない。止まるまでかけ続けて中立を挟むと、
+        次の後退側の信号が後退になりうる
+
+    === 安全側の設計 ===
+
+      - 強さは u_max で頭打ち (u は stop..back の割合。0.25 なら back までの 1/4)
+      - 1 回のブレーキは t_max まで。超えたら、over が e_off を下回るまで再び入らない
+        (/odom が壊れて速度を大きく返し続けても、かけっぱなしにならない)
+      - 車輪がロックすると /odom (車輪エンコーダ) が急に下がるので、v_min か e_off を
+        割って勝手に抜ける (ロックしたまま引きずらない)
+      - 非有限の入力では抜ける
+    """
+
+    def __init__(self, e_on: float, e_off: float, u_start: float, kb: float,
+                 u_max: float, v_min: float, t_max: float):
+        if not (0.0 <= e_off < e_on):
+            raise ValueError(
+                f"0 <= brake_e_off < brake_e_on であること: {e_off}, {e_on}")
+        if not (0.0 < u_max <= 1.0):
+            raise ValueError(f"brake_u_max は (0, 1] であること: {u_max}")
+        if not (0.0 <= u_start <= u_max):
+            raise ValueError(
+                f"0 <= brake_u_start <= brake_u_max であること: {u_start}, {u_max}")
+        if kb < 0.0 or v_min < 0.0 or t_max <= 0.0:
+            raise ValueError(
+                f"brake_kb >= 0, brake_v_min >= 0, brake_t_max > 0 であること: "
+                f"{kb}, {v_min}, {t_max}")
+        self.e_on, self.e_off = float(e_on), float(e_off)
+        self.u_start, self.kb, self.u_max = float(u_start), float(kb), float(u_max)
+        self.v_min, self.t_max = float(v_min), float(t_max)
+        self.active = False
+        self._t = 0.0
+        self._latched = False   # t_max で打ち切った。over < e_off まで入らない
+
+    def reset(self) -> None:
+        self.active = False
+        self._t = 0.0
+        self._latched = False
+
+    def update(self, v_cmd: float, v_meas: float, dt: float) -> float | None:
+        """1 周期進める。ブレーキ中は負の u、かけないときは None。"""
+        if not all(math.isfinite(x) for x in (v_cmd, v_meas, dt)) or dt <= 0.0:
+            self.reset()
+            return None
+        over = v_meas - v_cmd
+        if self._latched:
+            if over < self.e_off:
+                self._latched = False
+            return None
+        if not self.active:
+            if over > self.e_on and v_meas > self.v_min:
+                self.active = True
+                self._t = 0.0
+            else:
+                return None
+        if over < self.e_off or v_meas < self.v_min:
+            self.active = False
+            return None
+        self._t += dt
+        if self._t > self.t_max:
+            self.active = False
+            self._latched = True
+            return None
+        return -min(self.u_start + self.kb * (over - self.e_off), self.u_max)

@@ -17,6 +17,9 @@
     # PI に微分項を足した PID で走らせる（kd は yaml の speed_kd）
     ros2 launch minicar_motor motor_driver.launch.py speed_control:=pid
 
+    # 速すぎるときにブレーキをかける（強さは yaml の brake_*）
+    ros2 launch minicar_motor motor_driver.launch.py speed_brake:=true
+
 raceline.launch.py と違い、backend の既定は fabo_pca9685（実機で PWM を出す）。
 単体で上げる用途はベンチと実走だけなので。**車輪を浮かせてから起動する。**
 
@@ -63,6 +66,11 @@ def _driver_node(context):
     speed_control = LaunchConfiguration("speed_control").perform(context).strip()
     if speed_control:
         overrides["speed_control"] = speed_control
+    speed_brake = LaunchConfiguration("speed_brake").perform(context).strip().lower()
+    if speed_brake:
+        if speed_brake not in ("true", "false"):
+            raise ValueError(f"speed_brake は true / false: {speed_brake!r}")
+        overrides["speed_brake"] = speed_brake == "true"
 
     return [
         Node(
@@ -99,6 +107,8 @@ def generate_launch_description():
         DeclareLaunchArgument("throttle_map_u", default_value=""),
         # 空なら yaml の値。"off" / "pi" / "pid"（速度制御の A/B 比較用）
         DeclareLaunchArgument("speed_control", default_value=""),
+        # 空なら yaml の値。"true" / "false"（速すぎるときのブレーキ。pi / pid のときだけ効く）
+        DeclareLaunchArgument("speed_brake", default_value=""),
 
         OpaqueFunction(function=_driver_node),
     ])

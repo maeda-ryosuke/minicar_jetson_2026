@@ -20,7 +20,7 @@ import sys
 import numpy as np
 
 from minicar_motor.motor_driver_core import (
-    MotorCommand, MotorConfig, MotorDriverCore, SpeedController, as_table,
+    MotorCommand, MotorConfig, MotorDriverCore, SpeedBrake, SpeedController, as_table,
     piecewise_linear,
 )
 from minicar_motor.pwm_backend import DryRunBackend, make_backend
@@ -573,6 +573,83 @@ def test_speed_pid() -> None:
             pass
 
 
+def _brake_from_yaml() -> SpeedBrake:
+    """motor_driver_params.yaml の brake_*。無ければノードの既定と同じ値。"""
+    p = {"brake_e_on": 0.3, "brake_e_off": 0.1, "brake_u_start": 0.05, "brake_kb": 0.2,
+         "brake_u_max": 0.25, "brake_v_min": 0.5, "brake_t_max": 1.5}
+    md_path = os.path.join(CONFIG, "motor_driver_params.yaml")
+    if os.path.exists(md_path):
+        import yaml
+        with open(md_path, encoding="utf-8") as f:
+            y = yaml.safe_load(f)["motor_driver"]["ros__parameters"]
+        p.update({k: y[k] for k in p if k in y})
+    return SpeedBrake(**{k[len("brake_"):]: v for k, v in p.items()})
+
+
+def test_speed_brake() -> None:
+    """17. ブレーキ: 速すぎるときだけ負を出し、ヒステリシス・低速・時間上限で抜ける。"""
+    b = SpeedBrake(e_on=0.3, e_off=0.1, u_start=0.05, kb=0.2, u_max=0.25,
+                   v_min=0.5, t_max=1.5)
+    # 少し速いだけ (e_on 以下) ではかけない
+    check(b.update(1.8, 2.0, 0.02) is None, "17. over 0.2 でブレーキした")
+    # 1 m/s 速い: u_start + kb * (1.0 - 0.1) = 0.23
+    u = b.update(1.8, 2.8, 0.02)
+    check(u is not None and abs(u + 0.23) < 1e-12, f"17. over 1.0 の強さが -0.23 でない: {u}")
+    # 上限で頭打ち
+    u = b.update(1.0, 4.0, 0.02)
+    check(u is not None and abs(u + 0.25) < 1e-12, f"17. u_max で頭打ちしない: {u}")
+    # ヒステリシス: e_on を割っても e_off までは続ける
+    u = b.update(1.8, 2.0, 0.02)
+    check(u is not None and u < 0.0, f"17. e_off 前に抜けた: {u}")
+    check(b.update(1.8, 1.85, 0.02) is None, "17. e_off を割っても抜けない")
+    check(b.update(1.8, 2.0, 0.02) is None, "17. 抜けた直後に e_on 未満で再び入った")
+    # 低速ではかけない (止まるまでかけて中立を挟むと、次が後退になりうる)
+    b.reset()
+    check(b.update(0.1, 0.45, 0.02) is None, "17. v_min 未満でブレーキした")
+    check(b.update(0.1, 0.8, 0.02) is not None, "17. v_min 以上で入らない")
+    check(b.update(0.1, 0.45, 0.02) is None, "17. ブレーキ中に v_min を割っても抜けない")
+    # 時間上限: /odom が速い値を返し続けても t_max で打ち切り、差が縮むまで入らない
+    b.reset()
+    n = 0
+    while b.update(1.0, 3.0, 0.02) is not None and n < 1000:
+        n += 1
+    check(abs(n * 0.02 - 1.5) < 0.05, f"17. t_max 1.5s で打ち切らない: {n * 0.02:.2f}s")
+    check(all(b.update(1.0, 3.0, 0.02) is None for _ in range(100)),
+          "17. 打ち切り後、差が縮まないうちに再び入った")
+    b.update(1.0, 1.05, 0.02)
+    check(b.update(1.0, 3.0, 0.02) is not None, "17. 差が縮んだあとも再び入れない")
+    # 非有限は抜ける
+    for bad in ((math.nan, 3.0, 0.02), (1.0, math.inf, 0.02), (1.0, 3.0, 0.0)):
+        check(b.update(*bad) is None and not b.active, f"17. 非有限 {bad} で抜けない")
+    for kw in ({"e_off": 0.3}, {"e_off": -0.1}, {"u_max": 0.0}, {"u_max": 1.5},
+               {"u_start": 0.3}, {"kb": -0.1}, {"v_min": -1.0}, {"t_max": 0.0}):
+        args = dict(e_on=0.3, e_off=0.1, u_start=0.05, kb=0.2, u_max=0.25,
+                    v_min=0.5, t_max=1.5)
+        args.update(kw)
+        try:
+            SpeedBrake(**args)
+            check(False, f"17. {kw} を受け付けた")
+        except ValueError:
+            pass
+
+
+def test_speed_brake_real_config(core: MotorDriverCore) -> None:
+    """18. 実設定の yaml で、ブレーキの出力が stop..back の間で、上限を越えない。"""
+    b = _brake_from_yaml()
+    worst = 0.0
+    for v_cmd in np.linspace(core.cfg.v_eps * 1.01, core.cfg.v_max, 20):
+        for v_meas in np.linspace(0.0, core.cfg.v_max + 3.0, 40):
+            b.reset()
+            u = b.update(v_cmd, v_meas, 0.02)
+            if u is not None:
+                worst = min(worst, u)
+    c_worst = core.to_count(worst, "throttle")
+    lo, hi = sorted((core.cfg.throttle_back, core.cfg.throttle_stop))
+    check(lo <= c_worst <= hi, f"18. ブレーキ {c_worst} カウントが stop..back ({lo}..{hi}) の外")
+    check(worst >= -b.u_max - 1e-12, f"18. ブレーキ u={worst} が u_max を超えた")
+    print(f"  ブレーキの最強 u={worst:.3f} = {c_worst} カウント")
+
+
 def main() -> int:
     print("motor_driver_core の単体テスト")
     cfg = load_cfg()
@@ -603,6 +680,8 @@ def main() -> int:
         ("14. 速度 PI の設定検証", test_speed_pi_validation),
         ("15. 実設定の速度 PI / PID の最悪出力", lambda: test_speed_pi_real_config(core)),
         ("16. 速度 PID の微分項", test_speed_pid),
+        ("17. 速度ブレーキの入り・抜け・上限", test_speed_brake),
+        ("18. 実設定のブレーキの範囲", lambda: test_speed_brake_real_config(core)),
     ]
     for name, fn in tests:
         before = len(FAILURES)
