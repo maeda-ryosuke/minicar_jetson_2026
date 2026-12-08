@@ -373,7 +373,7 @@ motor_driver:
     #     が先に落ちてブレーキが抜ける、を繰り返す。滑るなら brake_u_max を下げる
     #   - ブレーキとアクセルがばたつくなら brake_e_on を上げるか brake_kb を下げる
     # /motor/speed_ctrl の state が 2 の間がブレーキ中 (u_out 列が負の値)。
-    speed_brake: false
+    speed_brake: true
     brake_e_on: 0.3               # [m/s] これだけ速すぎたら入る
     brake_e_off: 0.1              # [m/s] これより差が縮んだら抜ける (ヒステリシス)
     brake_u_start: 0.05           # [u] 入った直後の強さ (385 カウント)。ESC の不感帯を越える分
