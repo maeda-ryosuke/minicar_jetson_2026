@@ -39,6 +39,7 @@ class StaticUpdatePolicy:
         self._still_since: Optional[float] = None
         self._last_request: Optional[float] = None
         self.count = 0          # この停止で頼んだ回数
+        self._respread_done = False   # この停止で粒子を散らし直したか
 
     def update_speed(self, v: float, t: float) -> None:
         if abs(v) < self.cfg.speed_zero:
@@ -49,11 +50,27 @@ class StaticUpdatePolicy:
             self._still_since = None
             self._last_request = None
             self.count = 0
+            self._respread_done = False
+
+    def _still(self, t: float) -> bool:
+        # 1e-9 は時刻の足し引きの端数で境界がぶれないため
+        return self._still_since is not None and t - self._still_since >= self.cfg.still_time - 1e-9
+
+    def should_respread(self, t: float) -> bool:
+        """止まったと判定した最初の 1 回だけ True (粒子を散らし直す)。照合より先に呼ぶ。"""
+        if not self._still(t) or self._respread_done:
+            return False
+        self._respread_done = True
+        return True
+
+    def mark_respread(self) -> None:
+        """この停止ではもう散らした (起動時の /initialpose) ことにする。"""
+        self._respread_done = True
 
     def should_request(self, t: float) -> bool:
         """周期的に呼ぶ。True なら今 request_nomotion_update を呼ぶ (呼んだものとして数える)。"""
         c = self.cfg
-        if self._still_since is None or t - self._still_since < c.still_time:
+        if not self._still(t):
             return False
         if c.max_updates_per_stop and self.count >= c.max_updates_per_stop:
             return False

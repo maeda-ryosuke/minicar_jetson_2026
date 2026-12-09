@@ -46,3 +46,25 @@ def test_後退中は止まっていない扱い():
 def test_不正な設定は弾く():
     with pytest.raises(ValueError):
         StaticUpdatePolicy(StaticUpdateConfig(period=0.0))
+
+
+def test_散らし直しは止まるたびに1回だけ():
+    p = StaticUpdatePolicy(StaticUpdateConfig(still_time=0.2))
+    hits = []
+    speeds = [0.0] * 20 + [1.0] * 10 + [0.0] * 20
+    for i, v in enumerate(speeds):
+        t = round(i * 0.05, 3)
+        p.update_speed(v, t)
+        if p.should_respread(t):
+            hits.append(t)
+    assert hits == [0.2, 1.7]
+
+
+def test_起動時に散らしたらその停止では散らし直さない():
+    p = StaticUpdatePolicy(StaticUpdateConfig(still_time=0.2))
+    p.update_speed(0.0, 0.0)
+    p.mark_respread()
+    assert not p.should_respread(1.0)
+    p.update_speed(1.0, 1.1)
+    p.update_speed(0.0, 1.2)
+    assert p.should_respread(1.4)
