@@ -15,7 +15,7 @@ motor_driver_core.py (ROS 非依存)、PWM の書き込みは pwm_backend.py が
   4. 後退シーケンス ESC が後退に入るための 中立->中立->後退 (FaBo 準拠)
   5. 速度 PI     前進中は /odom の実速度でスロットルを補正する (speed_control: "pi")
                  "pid" は同じ PI に実速度の微分項を足したもの (A/B 比較用)
-                 speed_brake: true なら、指令より速すぎるときに ESC のブレーキを出す
+                 speed_brake: true なら、cmd_vel の速度が下がっている間 ESC のブレーキを出す
 
 5 が無いと、同じカウントでも負荷 (コーナー・つなぎ目・電池) で速度が変わり、
 止まっても出力が増えないので動き出せない (2026-10-16 の実走 bag で確認)。
@@ -66,7 +66,7 @@ from rclpy.qos import qos_profile_sensor_data
 from std_msgs.msg import Float64, Float64MultiArray
 
 from minicar_motor.motor_driver_core import (
-    MotorConfig, MotorDriverCore, SpeedBrake, SpeedController,
+    CmdDropBrake, MotorConfig, MotorDriverCore, SpeedController,
 )
 from minicar_motor.pwm_backend import make_backend
 
@@ -78,7 +78,7 @@ SC_INACTIVE = 0.0     # off、または停止・後退中で PI を使ってい�
 SC_ACTIVE = 1.0       # PI (pid なら PID) で補正している
 SC_ODOM_STALE = -1.0  # pi / pid なのに /odom が来ていない。u_ff だけで出している
 SC_ODOM_LOST = -2.0   # pi / pid で /odom が odom_lost_stop 以上途絶えた。中立で止めている
-SC_BRAKE = 2.0        # speed_brake で、速すぎるのでブレーキ (u_out < 0) を出している
+SC_BRAKE = 2.0        # speed_brake で、cmd が下がっているのでブレーキ (u_out < 0) を出している
 
 
 class MotorDriverNode(Node):
@@ -143,16 +143,14 @@ class MotorDriverNode(Node):
         # 微分項。speed_control: "pid" のときだけ使う ("pi" では kd を 0 にして渡す)。
         self.declare_parameter("speed_kd", 0.0)
         self.declare_parameter("speed_d_tau", 0.2)
-        # 速すぎるときのブレーキ。pi / pid のときだけ効く (/odom の実速度を使うため)。
-        # 値の根拠は motor_driver_params.yaml。
+        # 減速ブレーキ。cmd_vel の速度が下がっている間だけ固定の強さでかける。
+        # /odom は見ないので speed_control によらず効く。値の根拠は motor_driver_params.yaml。
         self.declare_parameter("speed_brake", False)
-        self.declare_parameter("brake_e_on", 0.3)
-        self.declare_parameter("brake_e_off", 0.1)
-        self.declare_parameter("brake_u_start", 0.05)
-        self.declare_parameter("brake_kb", 0.2)
-        self.declare_parameter("brake_u_max", 0.25)
+        self.declare_parameter("brake_u", 0.15)
         self.declare_parameter("brake_v_min", 0.5)
-        self.declare_parameter("brake_t_max", 1.5)
+        self.declare_parameter("brake_dv_min", 0.01)
+        self.declare_parameter("brake_hold", 0.1)
+        self.declare_parameter("brake_margin", 0.05)
 
         vp_path = str(self.get_parameter("vehicle_params_file").value)
         if not vp_path:
@@ -200,20 +198,13 @@ class MotorDriverNode(Node):
                 if self.speed_mode == "pid" else 0.0),
             d_tau=float(self.get_parameter("speed_d_tau").value),
         )
-        # off では /odom を制御に使わないので、ブレーキも使わない。
         self.brake = None
         if bool(self.get_parameter("speed_brake").value):
-            if self.speed_mode == "off":
-                self.get_logger().warn(
-                    "speed_brake: true だが speed_control: off。ブレーキは /odom の実速度で"
-                    "かけるので、off では使わない")
-            else:
-                g = lambda n: float(self.get_parameter(n).value)  # noqa: E731
-                self.brake = SpeedBrake(
-                    e_on=g("brake_e_on"), e_off=g("brake_e_off"),
-                    u_start=g("brake_u_start"), kb=g("brake_kb"),
-                    u_max=g("brake_u_max"), v_min=g("brake_v_min"),
-                    t_max=g("brake_t_max"))
+            g = lambda n: float(self.get_parameter(n).value)  # noqa: E731
+            self.brake = CmdDropBrake(
+                u_brake=g("brake_u"), v_min=g("brake_v_min"),
+                dv_min=g("brake_dv_min"), hold=g("brake_hold"),
+                margin=g("brake_margin"))
         self.odom_timeout = float(self.get_parameter("odom_timeout").value)
         self.odom_lost_stop = float(self.get_parameter("odom_lost_stop").value)
         self.meas_tau = float(self.get_parameter("speed_meas_tau").value)
@@ -301,11 +292,10 @@ class MotorDriverNode(Node):
         b = self.brake
         if b is not None:
             self.get_logger().info(
-                f"speed_brake=on (実速度が指令より {b.e_on} m/s 速いと入り、{b.e_off} m/s で抜ける。"
-                f"u={-b.u_start:+.2f}..{-b.u_max:+.2f} -> カウント "
-                f"{self.core.to_count(-b.u_start, 'throttle')}.."
-                f"{self.core.to_count(-b.u_max, 'throttle')}、"
-                f"v_meas < {b.v_min} m/s ではかけない、1 回最大 {b.t_max}s)")
+                f"speed_brake=on (cmd_vel の速度が下がっている間 u={-b.u_brake:+.2f} = "
+                f"{self.core.to_count(-b.u_brake, 'throttle')} カウント。"
+                f"下がりを見てから {b.hold}s 保持、実測が cmd + {b.margin} m/s を下回ったらやめる、"
+                f"v_cmd < {b.v_min} m/s ではかけない)")
         else:
             self.get_logger().info("speed_brake=off")
         if self.backend.name == "dryrun":
@@ -403,12 +393,16 @@ class MotorDriverNode(Node):
         self._rev_state = "idle"
         # 積分も捨てる。止まっている間に溜めた分で、再開した瞬間に飛び出さない。
         self.speed.reset()
-        self._reset_brake()
+        self._brake_neutral_seen()
         self._publish_speed(0.0, 0.0, None, state)
 
-    def _reset_brake(self) -> None:
+    def _brake_neutral_seen(self) -> None:
+        """中立 (または後退側) を出した。次は前進を出すまでブレーキさせない。
+
+        ダブルタップ式 ESC は、中立のあとの後退信号を後退と受け取る。
+        """
         if self.brake is not None:
-            self.brake.reset()
+            self.brake.neutral_seen()
 
     # ------------------------------------------------------------------
     def _throttle_u(self, v_cmd: float) -> float:
@@ -527,30 +521,36 @@ class MotorDriverNode(Node):
         積分を捨てる。溜めたまま次の前進に持ち越すと、再開した瞬間に飛び出す。
         """
         forward = v_cmd > self.cfg.v_eps and self._rev_state == "idle"
-        if self.speed_mode == "off" or not forward:
+        if not forward:
             self.speed.reset()
-            self._reset_brake()
+            self._brake_neutral_seen()
+            self._publish_speed(v_cmd, u_ff, None, SC_INACTIVE)
+            return u_ff
+        # cmd が下がっている間、実測がまだ cmd より速ければブレーキ。
+        # 実測が cmd まで落ちたらやめて下の PI に任せる。/odom 途絶ならかけない。
+        # 前進出力から中立を挟まずに入り、抜けたら下の前進出力へ直接戻る
+        # (ダブルタップ式 ESC で後退に入らない)。
+        if self.brake is not None:
+            v_meas = self._v_meas if self._odom_fresh() else math.nan
+            u_b = self.brake.update(v_cmd, self.dt, v_meas)
+            if u_b is not None:
+                # 積分は捨てずに止めておく。境目の前後で throttle_map のずれは同じくらいなので、
+                # 抜けたあと溜め直す間に速度が落ち込まないように。
+                self.speed.hold()
+                self._publish_speed(v_cmd, u_ff, None, SC_BRAKE, u_out=u_b)
+                return u_b
+        if self.speed_mode == "off":
+            self.speed.reset()
             self._publish_speed(v_cmd, u_ff, None, SC_INACTIVE)
             return u_ff
         if not self._odom_fresh():
-            # 実速度が分からないのでブレーキもかけない (惰性で落とす従来の動き)。
             self.speed.reset()
-            self._reset_brake()
             self.get_logger().warn(
                 f"{self.get_parameter('odom_topic').value} が "
                 f"{self.odom_timeout}s 以上来ない。速度 PI を止めて throttle_map だけで出力",
                 throttle_duration_sec=1.0)
             self._publish_speed(v_cmd, u_ff, None, SC_ODOM_STALE)
             return u_ff
-        # 速すぎるときはブレーキ。前進出力から中立を挟まずに入り、抜けたら
-        # 下の PI の前進出力 (>= u_min) へ直接戻る (ダブルタップ式 ESC で後退に入らない)。
-        if self.brake is not None:
-            u_b = self.brake.update(v_cmd, self._v_meas, self.dt)
-            if u_b is not None:
-                # ブレーキ中は積分を捨てる。抜けた瞬間に溜めた分で飛び出さない。
-                self.speed.reset()
-                self._publish_speed(v_cmd, u_ff, None, SC_BRAKE, u_out=u_b)
-                return u_b
         out = self.speed.update(v_cmd, self._v_meas, u_ff, self.dt)
         self._publish_speed(v_cmd, u_ff, out, SC_ACTIVE)
         return out.u

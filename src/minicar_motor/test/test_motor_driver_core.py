@@ -20,7 +20,7 @@ import sys
 import numpy as np
 
 from minicar_motor.motor_driver_core import (
-    MotorCommand, MotorConfig, MotorDriverCore, SpeedBrake, SpeedController, as_table,
+    CmdDropBrake, MotorCommand, MotorConfig, MotorDriverCore, SpeedController, as_table,
     piecewise_linear,
 )
 from minicar_motor.pwm_backend import DryRunBackend, make_backend
@@ -573,81 +573,126 @@ def test_speed_pid() -> None:
             pass
 
 
-def _brake_from_yaml() -> SpeedBrake:
+def _brake_from_yaml() -> CmdDropBrake:
     """motor_driver_params.yaml の brake_*。無ければノードの既定と同じ値。"""
-    p = {"brake_e_on": 0.3, "brake_e_off": 0.1, "brake_u_start": 0.05, "brake_kb": 0.2,
-         "brake_u_max": 0.25, "brake_v_min": 0.5, "brake_t_max": 1.5}
+    p = {"brake_u": 0.08, "brake_v_min": 0.5, "brake_dv_min": 0.01, "brake_hold": 0.1,
+         "brake_margin": 0.05}
     md_path = os.path.join(CONFIG, "motor_driver_params.yaml")
     if os.path.exists(md_path):
         import yaml
         with open(md_path, encoding="utf-8") as f:
             y = yaml.safe_load(f)["motor_driver"]["ros__parameters"]
         p.update({k: y[k] for k in p if k in y})
-    return SpeedBrake(**{k[len("brake_"):]: v for k, v in p.items()})
+    return CmdDropBrake(u_brake=p["brake_u"], v_min=p["brake_v_min"],
+                        dv_min=p["brake_dv_min"], hold=p["brake_hold"],
+                        margin=p["brake_margin"])
 
 
-def test_speed_brake() -> None:
-    """17. ブレーキ: 速すぎるときだけ負を出し、ヒステリシス・低速・時間上限で抜ける。"""
-    b = SpeedBrake(e_on=0.3, e_off=0.1, u_start=0.05, kb=0.2, u_max=0.25,
-                   v_min=0.5, t_max=1.5)
-    # 少し速いだけ (e_on 以下) ではかけない
-    check(b.update(1.8, 2.0, 0.02) is None, "17. over 0.2 でブレーキした")
-    # 1 m/s 速い: u_start + kb * (1.0 - 0.1) = 0.23
-    u = b.update(1.8, 2.8, 0.02)
-    check(u is not None and abs(u + 0.23) < 1e-12, f"17. over 1.0 の強さが -0.23 でない: {u}")
-    # 上限で頭打ち
-    u = b.update(1.0, 4.0, 0.02)
-    check(u is not None and abs(u + 0.25) < 1e-12, f"17. u_max で頭打ちしない: {u}")
-    # ヒステリシス: e_on を割っても e_off までは続ける
-    u = b.update(1.8, 2.0, 0.02)
-    check(u is not None and u < 0.0, f"17. e_off 前に抜けた: {u}")
-    check(b.update(1.8, 1.85, 0.02) is None, "17. e_off を割っても抜けない")
-    check(b.update(1.8, 2.0, 0.02) is None, "17. 抜けた直後に e_on 未満で再び入った")
-    # 低速ではかけない (止まるまでかけて中立を挟むと、次が後退になりうる)
-    b.reset()
-    check(b.update(0.1, 0.45, 0.02) is None, "17. v_min 未満でブレーキした")
-    check(b.update(0.1, 0.8, 0.02) is not None, "17. v_min 以上で入らない")
-    check(b.update(0.1, 0.45, 0.02) is None, "17. ブレーキ中に v_min を割っても抜けない")
-    # 時間上限: /odom が速い値を返し続けても t_max で打ち切り、差が縮むまで入らない
-    b.reset()
-    n = 0
-    while b.update(1.0, 3.0, 0.02) is not None and n < 1000:
-        n += 1
-    check(abs(n * 0.02 - 1.5) < 0.05, f"17. t_max 1.5s で打ち切らない: {n * 0.02:.2f}s")
-    check(all(b.update(1.0, 3.0, 0.02) is None for _ in range(100)),
-          "17. 打ち切り後、差が縮まないうちに再び入った")
-    b.update(1.0, 1.05, 0.02)
-    check(b.update(1.0, 3.0, 0.02) is not None, "17. 差が縮んだあとも再び入れない")
-    # 非有限は抜ける
-    for bad in ((math.nan, 3.0, 0.02), (1.0, math.inf, 0.02), (1.0, 3.0, 0.0)):
-        check(b.update(*bad) is None and not b.active, f"17. 非有限 {bad} で抜けない")
-    for kw in ({"e_off": 0.3}, {"e_off": -0.1}, {"u_max": 0.0}, {"u_max": 1.5},
-               {"u_start": 0.3}, {"kb": -0.1}, {"v_min": -1.0}, {"t_max": 0.0}):
-        args = dict(e_on=0.3, e_off=0.1, u_start=0.05, kb=0.2, u_max=0.25,
-                    v_min=0.5, t_max=1.5)
+def _ramp(v0: float, v1: float, decel: float, dt_drv: float = 0.02,
+          dt_cmd: float = 1.0 / 30.0, t_before: float = 0.5, t_after: float = 0.5):
+    """ドライバ 50Hz から見た v_cmd の列。cmd は 30Hz で更新され、v0 -> v1 を decel で下る。"""
+    out, t, t_ramp = [], 0.0, (v0 - v1) / decel
+    while t < t_before + t_ramp + t_after:
+        t_cmd = math.floor(t / dt_cmd) * dt_cmd           # 直近に届いた cmd の時刻
+        out.append(min(v0, max(v1, v0 - decel * max(0.0, t_cmd - t_before))))
+        t += dt_drv
+    return out
+
+
+def test_cmd_drop_brake() -> None:
+    """17. cmd が下がっている間だけ固定の強さでかけ、30Hz の cmd でも途切れない。
+    実測が cmd まで落ちたら (または実測が無ければ) かけない。"""
+    b = CmdDropBrake(u_brake=0.15, v_min=0.5, dv_min=0.01, hold=0.1)
+    seq = _ramp(2.8, 1.8, decel=1.5)
+    us = [b.update(v, 0.02) for v in seq]
+    on = [k for k, u in enumerate(us) if u is not None]
+    check(all(u is None or abs(u + 0.15) < 1e-12 for u in us), "17. 強さが brake_u でない")
+    check(len(on) > 0, "17. cmd が下がってもかからない")
+    if on:
+        check(on == list(range(on[0], on[-1] + 1)), "17. 30Hz の cmd でブレーキが途切れた")
+        t_on = len(on) * 0.02
+        # 下げる幅 / decel = 0.667s。前後に hold と cmd の周期ぶんずれる
+        check(0.6 < t_on < 0.667 + 0.1 + 0.05, f"17. かけた時間 {t_on:.2f}s が下り坂の長さと合わない")
+        check(abs(seq[on[0] - 1] - 2.8) < 1e-9 and seq[on[0]] < 2.8,
+              "17. cmd が下がり始めた周期にかかっていない")
+    # 一定・上りではかけない
+    b = CmdDropBrake(u_brake=0.15, v_min=0.5, dv_min=0.01, hold=0.1)
+    check(all(b.update(v, 0.02) is None for v in [2.0] * 50 + list(np.linspace(2.0, 3.0, 50))),
+          "17. cmd が一定・上りなのにかけた")
+    # dv_min 未満の揺れ (MPPI が速度を決めるモードの細かい上下) ではかけない
+    b = CmdDropBrake(u_brake=0.15, v_min=0.5, dv_min=0.01, hold=0.1)
+    rng = np.random.default_rng(0)
+    check(all(b.update(2.0 + rng.uniform(-0.004, 0.004), 0.02) is None for _ in range(200)),
+          "17. 小さな揺れでかけた")
+    # 止まり際 (v_cmd < v_min) はかけない
+    b = CmdDropBrake(u_brake=0.15, v_min=0.5, dv_min=0.01, hold=0.1)
+    us = [b.update(v, 0.02) for v in _ramp(1.0, 0.0, decel=1.5)]
+    seq = _ramp(1.0, 0.0, decel=1.5)
+    check(all(u is None for u, v in zip(us, seq) if v < 0.5), "17. v_cmd < v_min でかけた")
+    check(any(u is not None for u in us), "17. v_min より上の下り坂でかからない")
+    # 中立のあとは、前進を 1 周期出すまでかけない (ダブルタップ式 ESC で後退に入らない)
+    b = CmdDropBrake(u_brake=0.15, v_min=0.5, dv_min=0.01, hold=0.1)
+    b.update(2.8, 0.02)
+    b.update(2.7, 0.02)
+    check(b.active, "17. 下がったのにかかっていない")
+    b.neutral_seen()
+    check(b.update(2.6, 0.02) is None, "17. 中立直後の周期にブレーキした (後退に入りうる)")
+    check(b.update(2.5, 0.02) is not None, "17. 前進を 1 周期出したあとも下り坂でかからない")
+    # 実測は「やめる」条件だけ: 下り坂の途中で cmd + margin を下回ったらやめ、戻ればまたかける
+    b = CmdDropBrake(u_brake=0.08, v_min=0.5, dv_min=0.01, hold=0.1, margin=0.05)
+    seq = _ramp(2.8, 1.8, decel=0.5)
+    vm_fast = [v + 0.3 for v in seq]               # cmd より速いまま
+    us = [b.update(v, 0.02, m) for v, m in zip(seq, vm_fast)]
+    check(sum(u is not None for u in us) * 0.02 > 1.9, "17. 速いままなのに下り坂の間かけ続けない")
+    b = CmdDropBrake(u_brake=0.08, v_min=0.5, dv_min=0.01, hold=0.1, margin=0.05)
+    us = [b.update(v, 0.02, v + 0.04) for v in seq]  # cmd + margin 未満 (もう落ちている)
+    check(all(u is None for u in us), "17. 実測が cmd まで落ちているのにかけた")
+    b = CmdDropBrake(u_brake=0.08, v_min=0.5, dv_min=0.01, hold=0.1, margin=0.05)
+    us = [b.update(v, 0.02, math.nan) for v in seq]  # /odom 途絶
+    check(all(u is None for u in us), "17. 実測が無い (NaN) のにかけた")
+    # cmd が一定なら、実測がいくら速くてもかけない (12/08 版の揺れの原因)
+    b = CmdDropBrake(u_brake=0.08, v_min=0.5, dv_min=0.01, hold=0.1, margin=0.05)
+    check(all(b.update(1.8, 0.02, 3.0) is None for _ in range(100)),
+          "17. cmd 一定で実測が速いだけでかけた")
+    try:
+        CmdDropBrake(u_brake=0.08, v_min=0.5, dv_min=0.01, hold=0.1, margin=-0.1)
+        check(False, "17. margin < 0 を受け付けた")
+    except ValueError:
+        pass
+    # 非有限は中立と同じ扱い
+    for bad in ((math.nan, 0.02), (2.0, math.inf), (2.0, 0.0)):
+        check(b.update(*bad) is None and not b.active, f"17. 非有限 {bad} でかけた")
+    for kw in ({"u_brake": 0.0}, {"u_brake": 1.5}, {"v_min": -0.1}, {"dv_min": 0.0},
+               {"hold": 0.0}):
+        args = dict(u_brake=0.15, v_min=0.5, dv_min=0.01, hold=0.1)
         args.update(kw)
         try:
-            SpeedBrake(**args)
+            CmdDropBrake(**args)
             check(False, f"17. {kw} を受け付けた")
         except ValueError:
             pass
 
 
-def test_speed_brake_real_config(core: MotorDriverCore) -> None:
-    """18. 実設定の yaml で、ブレーキの出力が stop..back の間で、上限を越えない。"""
+def test_speed_pi_hold() -> None:
+    """17b. hold: 積分は残し、再開した周期に微分が跳ねない。"""
+    sc = SpeedController(kp=0.19, ki=0.152, i_min=-0.057, i_max=0.114, u_max=1.0,
+                         u_min=0.093, kd=0.04, d_tau=0.1)
+    for _ in range(100):
+        sc.update(2.0, 1.5, 0.5, 0.02)
+    u_i = sc.u_i
+    sc.hold()
+    check(sc.u_i == u_i, f"17b. hold で積分が変わった: {u_i} -> {sc.u_i}")
+    out = sc.update(1.8, 0.5, 0.5, 0.02)   # ブレーキ中に 1.5 -> 0.5 まで落ちていても
+    check(out.u_d == 0.0, f"17b. hold 明けに微分が跳ねた: {out.u_d}")
+
+
+def test_brake_real_config(core: MotorDriverCore) -> None:
+    """18. 実設定の yaml で、ブレーキのカウントが stop..back の間に収まる。"""
     b = _brake_from_yaml()
-    worst = 0.0
-    for v_cmd in np.linspace(core.cfg.v_eps * 1.01, core.cfg.v_max, 20):
-        for v_meas in np.linspace(0.0, core.cfg.v_max + 3.0, 40):
-            b.reset()
-            u = b.update(v_cmd, v_meas, 0.02)
-            if u is not None:
-                worst = min(worst, u)
-    c_worst = core.to_count(worst, "throttle")
+    c = core.to_count(-b.u_brake, "throttle")
     lo, hi = sorted((core.cfg.throttle_back, core.cfg.throttle_stop))
-    check(lo <= c_worst <= hi, f"18. ブレーキ {c_worst} カウントが stop..back ({lo}..{hi}) の外")
-    check(worst >= -b.u_max - 1e-12, f"18. ブレーキ u={worst} が u_max を超えた")
-    print(f"  ブレーキの最強 u={worst:.3f} = {c_worst} カウント")
+    check(lo <= c <= hi, f"18. ブレーキ {c} カウントが stop..back ({lo}..{hi}) の外")
+    print(f"  ブレーキ u={-b.u_brake:.3f} = {c} カウント")
 
 
 def main() -> int:
@@ -680,8 +725,9 @@ def main() -> int:
         ("14. 速度 PI の設定検証", test_speed_pi_validation),
         ("15. 実設定の速度 PI / PID の最悪出力", lambda: test_speed_pi_real_config(core)),
         ("16. 速度 PID の微分項", test_speed_pid),
-        ("17. 速度ブレーキの入り・抜け・上限", test_speed_brake),
-        ("18. 実設定のブレーキの範囲", lambda: test_speed_brake_real_config(core)),
+        ("17. 減速ブレーキ (cmd の下り坂だけ)", test_cmd_drop_brake),
+        ("17b. 速度 PI の hold", test_speed_pi_hold),
+        ("18. 実設定のブレーキの範囲", lambda: test_brake_real_config(core)),
     ]
     for name, fn in tests:
         before = len(FAILURES)
