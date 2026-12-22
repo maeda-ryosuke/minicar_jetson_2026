@@ -1,0 +1,24 @@
+# runmode_publisher ノードのパラメータ(実機)。
+#
+#   RUN --(残り時間が 0)--> PARKING --(駐車ゾーンに入った)--> PARKING_END
+#
+# 先頭キーは実行時のノード名と一致必須。
+# parking_zones_yaml / parking_spot は launch の引数で渡す。
+
+runmode_publisher:
+  ros__parameters:
+    # PARKING までの持ち時間 [s]。走り出した瞬間から数え、残り 0 で PARKING に切り替える。
+    # 台上やコースで遷移を確かめるときは launch の parking_time:=10.0 で短くする。
+    parking_time: 180.0
+
+    # /odom の実速度がこれを超えた瞬間を「走り出した」とする [m/s]。
+    # stall_stop の arm_speed と同じ値。
+    arm_speed: 0.2
+
+    # /run_mode を出す周期 [Hz]。駐車ゾーンの判定もこの周期。
+    rate: 10.0
+
+    odom_topic: "/odom"
+    run_mode_topic: "/run_mode"
+    map_frame: "map"
+    base_frame: "base_link"
