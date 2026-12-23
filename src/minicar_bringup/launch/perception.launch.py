@@ -3,9 +3,8 @@
     ros2 launch minicar_bringup perception.launch.py                    # localization
     ros2 launch minicar_bringup perception.launch.py slam_mode:=mapping # 地図作成
 
-TG30 などのセンサは compose の command (sensors.launch.py) が自動起動するので、
-既定では起動しない。compose 外で使うときだけ with_sensors:=true にする
-(二重に起動すると TG30 のシリアルポートを取り合う)。
+TG30 などのセンサ(sensors.launch.py)も既定で一緒に起動する。sensors.launch.py を
+別に起動済みのときは with_sensors:=false にする(二重に起動すると TG30 のシリアルポートを取り合う)。
 
 ホスト側の micro-ROS Agent と EKF (odom -> base_link) はこの launch の外。
 """
@@ -46,7 +45,7 @@ def generate_launch_description():
         DeclareLaunchArgument("use_sim_time", default_value="false"),
         # localization のときだけ使う。拡張子は付けない。
         DeclareLaunchArgument("posegraph_file", default_value="/maps/track_v1"),
-        DeclareLaunchArgument("with_sensors", default_value="false"),
+        DeclareLaunchArgument("with_sensors", default_value="true"),
         DeclareLaunchArgument("enable_camera", default_value="false"),
 
         IncludeLaunchDescription(

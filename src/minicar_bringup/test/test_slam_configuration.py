@@ -46,6 +46,8 @@ def test_slam_launch_files_expose_required_arguments(tmp_path):
             "initial_x", "initial_y", "initial_yaw",
         ),
         "sensors.launch.py": ("enable_lidar", "enable_camera"),
+        "race.launch.py": ("with_sensors", "enable_camera"),
+        "race_zone.launch.py": ("with_sensors", "enable_camera"),
         "perception.launch.py": (
             "slam_mode", "use_sim_time", "posegraph_file", "with_sensors",
             "enable_camera",

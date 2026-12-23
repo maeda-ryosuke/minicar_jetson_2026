@@ -4,7 +4,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      # rviz2 を含まない実機用ステージ。replay ステージは PC でだけ使う。
+      # 実機用ステージ(RViz プラグイン・日本語フォントなし)。replay は PC でだけ使う。
       target: base
     container_name: jetson_humble
 
@@ -48,21 +48,14 @@ services:
       - ./src/minicar_raceline/config:/ws/install/minicar_raceline/share/minicar_raceline/config:ro
       - ./src/minicar_safety/config:/ws/install/minicar_safety/share/minicar_safety/config:ro
       - ./src/minicar_nav2_zone/config:/ws/install/minicar_nav2_zone/share/minicar_nav2_zone/config:ro
-      # D455 の取付TF(camera_mount.yaml)・ドライバ設定も同様。
+      # D455 の取付TF・ドライバ設定も同様。
       - ./src/minicar_realsense/config:/ws/install/minicar_realsense/share/minicar_realsense/config:ro
       - ./src/my_mppi_controller/config:/ws/install/my_mppi_controller/share/my_mppi_controller/config:ro
       - ./src/speed_zone_publisher/config:/ws/install/speed_zone_publisher/share/speed_zone_publisher/config:ro
 
-    # センサとその静的TFのみ自動起動。SLAM・MPPIは手動起動する。
-    # D455 は ENABLE_CAMERA=true のときだけ起動する(camera_mount.yaml の実測設定が必要)。
-    # TG30 の無い PC で D455 だけ使うときは ENABLE_LIDAR=false。
-    command:
-      - ros2
-      - launch
-      - minicar_bringup
-      - sensors.launch.py
-      - enable_lidar:=${ENABLE_LIDAR:-true}
-      - enable_camera:=${ENABLE_CAMERA:-false}
+    # 起動時には何も立ち上げない。センサは race*.launch.py / perception.launch.py が
+    # 一緒に起動するか、sensors.launch.py を exec で起動する(コマンドリスト.md)。
+    command: ["sleep", "infinity"]
     restart: unless-stopped
     stdin_open: true
     tty: true

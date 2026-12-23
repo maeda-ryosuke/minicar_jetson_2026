@@ -35,8 +35,8 @@ git pull
 docker compose up -d --build
 ```
 
-- `jetson` コンテナは起動時に `sensors.launch.py`（TG30 LiDAR）を自動起動する。
-  **LiDAR の USB が挿さっていないとコンテナが起動しない**ので、ベンチ中も挿しておく
+- `jetson` コンテナは起動時に何も立ち上げない（LiDAR が挿さっていなくても起動する）。
+  ベンチでは TG30 は不要
 - FaBo の JupyterLab など、PCA9685 を触る別プロセスは止めておく
   （両方が書き込むと出力を取り合う）
 
