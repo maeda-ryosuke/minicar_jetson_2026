@@ -114,9 +114,15 @@ sudo sysctl -w net.core.rmem_max=2147483647 net.core.rmem_default=2147483647
 
 `ENABLE_CAMERA=true`のときだけ`sensors.launch.py`がD455を含めて起動する。
 既定は`false`で、D455未接続でも従来どおりLiDAR系だけが起動する。
+`camera_mount.yaml`に実測値を入れて`configured: true`にするまでは、D455を有効にすると
+launchがエラーで止まる(`src/minicar_realsense/config`はマウント済みなので、直したらbuild不要)。
+TG30の無いPCなどでD455だけ使うときは`ENABLE_LIDAR=false`を足す。
 
 ```bash
 ENABLE_CAMERA=true docker compose up -d jetson
+# D455だけ(TG30なし)
+ENABLE_LIDAR=false ENABLE_CAMERA=true docker compose up -d jetson
+docker compose exec jetson rs-enumerate-devices -s
 docker compose exec jetson ros2 topic hz /camera/infra1/image_rect_raw
 docker compose exec jetson ros2 topic hz /camera/imu
 docker compose exec jetson ros2 run tf2_ros tf2_echo base_link camera_infra1_optical_frame
@@ -207,9 +213,9 @@ SSHセッションを開き直し、`ros2 daemon stop`の後にmicro-ROS Agent�
 
 Jetson上でbuildすることで公式`ros:humble`のARM64イメージが選ばれる。
 TG30をUSB接続し、旧`tg30_publisher`とホスト側の同じLiDAR静的TFを停止しておく。
-既定のホストポートは`/dev/ttyUSB0`。異なる場合は、以下の起動前に
-`export LIDAR_DEVICE=/dev/serial/by-id/実際のデバイス名`などで指定する。
-コンテナ内では常に`/dev/ttyUSB0`へマップする。
+既定のポートは`/dev/ttyUSB0`。compose はホストの`/dev`をそのままbindするので、
+異なる場合は`src/minicar_scan/config/TG30.yaml`の`port`を
+`/dev/serial/by-id/実際のデバイス名`などに変えてbuildし直す。
 
 ```bash
 cd <リポジトリのルート>

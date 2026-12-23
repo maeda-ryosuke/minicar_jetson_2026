@@ -13,13 +13,14 @@ services:
     # Fast DDS は host network の参加者を同一ホストと判定して SHM を選ぶため、
     # ホストとコンテナで IPC namespace も共有する必要がある。
     ipc: host
-    devices:
-      - "${LIDAR_DEVICE:-/dev/ttyUSB0}:/dev/ttyUSB0"
-    # PCA9685 (FaBo)。Orin Nano の I2C バスは 7。
-      - "${I2C_DEVICE:-/dev/i2c-7}:/dev/i2c-7"
-    # D455 (librealsense RSUSB backend) は libusb で /dev/bus/usb を直接開く。
-    # 抜き差しや rs-fw-update 時の再列挙に追従できるよう devices ではなく bind する。
+    # センサが無くてもコンテナを作れるよう devices は使わず、/dev を bind して
+    # 使ってよいデバイスの種類だけ許可する。抜き差し・再列挙にも再作成なしで追従する。
+    #   188: ttyUSB (TG30。ポートは minicar_scan/config/TG30.yaml)
+    #    89: i2c    (PCA9685 (FaBo)。Orin Nano のバスは 7)
+    #   189: USB    (D455。librealsense RSUSB backend は libusb で /dev/bus/usb を直接開く)
     device_cgroup_rules:
+      - "c 188:* rmw"
+      - "c 89:* rmw"
       - "c 189:* rmw"
 
 
@@ -34,7 +35,7 @@ services:
     volumes:
       - ./maps:/maps:rw
       - ./bags:/bags:rw
-      - /dev/bus/usb:/dev/bus/usb
+      - /dev:/dev
       # モータ校正値 (pwm_params.json, motor_driver_params.yaml) をホストの src と
       # 共有する。motor_bench の save がホストへ直接書き戻し、変更はドライバ再起動で反映。
       - ./src/minicar_motor/config:/ws/install/minicar_motor/share/minicar_motor/config:rw
@@ -47,16 +48,20 @@ services:
       - ./src/minicar_raceline/config:/ws/install/minicar_raceline/share/minicar_raceline/config:ro
       - ./src/minicar_safety/config:/ws/install/minicar_safety/share/minicar_safety/config:ro
       - ./src/minicar_nav2_zone/config:/ws/install/minicar_nav2_zone/share/minicar_nav2_zone/config:ro
+      # D455 の取付TF(camera_mount.yaml)・ドライバ設定も同様。
+      - ./src/minicar_realsense/config:/ws/install/minicar_realsense/share/minicar_realsense/config:ro
       - ./src/my_mppi_controller/config:/ws/install/my_mppi_controller/share/my_mppi_controller/config:ro
       - ./src/speed_zone_publisher/config:/ws/install/speed_zone_publisher/share/speed_zone_publisher/config:ro
 
     # センサとその静的TFのみ自動起動。SLAM・MPPIは手動起動する。
     # D455 は ENABLE_CAMERA=true のときだけ起動する(camera_mount.yaml の実測設定が必要)。
+    # TG30 の無い PC で D455 だけ使うときは ENABLE_LIDAR=false。
     command:
       - ros2
       - launch
       - minicar_bringup
       - sensors.launch.py
+      - enable_lidar:=${ENABLE_LIDAR:-true}
       - enable_camera:=${ENABLE_CAMERA:-false}
     restart: unless-stopped
     stdin_open: true
