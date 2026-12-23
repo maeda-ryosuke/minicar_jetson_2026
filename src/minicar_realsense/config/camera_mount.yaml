@@ -4,7 +4,7 @@ camera_mount:
   configured: true
   parent_frame: base_link
   child_frame: camera_link
-  x: 0.0
+  x: -0.1
   y: 0.0
   z: 0.0
   roll: 0.0
