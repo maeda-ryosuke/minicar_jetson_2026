@@ -6,6 +6,11 @@
     enable_depth: false
     depth_module.emitter_enabled: 0
     depth_module.profile: "640x360x90"
+    # 露光は明るい場所に合わせて固定する(20261223 の bag で自動露光が選んだ最短値)。
+    # 露光を 11000 us より長くすると 90 Hz を保てない。
+    depth_module.enable_auto_exposure: false
+    depth_module.exposure: 4500   # us
+    depth_module.gain: 16
     enable_gyro: true
     enable_accel: true
     gyro_fps: 200

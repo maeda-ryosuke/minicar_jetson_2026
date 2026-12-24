@@ -119,6 +119,25 @@ docker compose exec jetson bash -c "ros2 run tf2_ros tf2_echo base_link camera_i
 
 左右IRは約90 Hz、IMUは約200 Hzが目安。
 
+### 4. 露光
+
+IRの露光は自動にせず、コースの明るい場所に合わせて`src/minicar_realsense/config/d455.yaml`で固定している
+(露光4500 us、ゲイン16。2026-12-23のbag 2本で自動露光が選んだ最短値による)。
+暗い場所は自動露光のときより暗く写る。照明が変わったら値を見直す。
+
+```bash
+docker compose exec jetson bash -c "ros2 param get /camera/camera depth_module.enable_auto_exposure"  # False
+docker compose exec jetson bash -c "ros2 param get /camera/camera depth_module.exposure"              # 4500
+docker compose exec jetson bash -c "ros2 topic echo --once /camera/infra1/metadata"                   # actual_exposure が約4500、auto_exposure が 0
+```
+
+暗すぎるときは、起動したままゲインから調整し(明るい場所の白飛びとノイズは増える)、決めた値をyamlに書く。
+露光は90 Hzの1フレーム(約11.1 ms)より短くする。
+
+```bash
+docker compose exec jetson bash -c "ros2 param set /camera/camera depth_module.gain 32"
+```
+
 ## cuVSLAM
 
 `minicar_vslam`パッケージの`vslam.launch.py`がIsaac ROS cuVSLAM(`isaac_ros_visual_slam`)を起動し、

@@ -13,13 +13,12 @@ services:
     # Fast DDS は host network の参加者を同一ホストと判定して SHM を選ぶため、
     # ホストとコンテナで IPC namespace も共有する必要がある。
     ipc: host
-    # cuVSLAM (Isaac ROS) が GPU を使う。PC (nvidia-container-toolkit) でも Jetson でも同じ。
-    runtime: nvidia
-    # センサが無くてもコンテナを作れるよう devices は使わず、/dev を bind して
-    # 使ってよいデバイスの種類だけ許可する。抜き差し・再列挙にも再作成なしで追従する。
-    #   188: ttyUSB (TG30。ポートは minicar_scan/config/TG30.yaml)
-    #    89: i2c    (PCA9685 (FaBo)。Orin Nano のバスは 7)
-    #   189: USB    (D455。librealsense RSUSB backend は libusb で /dev/bus/usb を直接開く)
+    devices:
+      - "${LIDAR_DEVICE:-/dev/ttyUSB0}:/dev/ttyUSB0"
+    # PCA9685 (FaBo)。Orin Nano の I2C バスは 7。
+      - "${I2C_DEVICE:-/dev/i2c-7}:/dev/i2c-7"
+    # D455 (librealsense RSUSB backend) は libusb で /dev/bus/usb を直接開く。
+    # 抜き差しや rs-fw-update 時の再列挙に追従できるよう devices ではなく bind する。
     device_cgroup_rules:
       - "c 188:* rmw"
       - "c 89:* rmw"
@@ -52,9 +51,6 @@ services:
       - ./src/minicar_raceline/config:/ws/install/minicar_raceline/share/minicar_raceline/config:ro
       - ./src/minicar_safety/config:/ws/install/minicar_safety/share/minicar_safety/config:ro
       - ./src/minicar_nav2_zone/config:/ws/install/minicar_nav2_zone/share/minicar_nav2_zone/config:ro
-      # D455 の取付TF・ドライバ設定と cuVSLAM の設定も同様。
-      - ./src/minicar_realsense/config:/ws/install/minicar_realsense/share/minicar_realsense/config:ro
-      - ./src/minicar_vslam/config:/ws/install/minicar_vslam/share/minicar_vslam/config:ro
       - ./src/my_mppi_controller/config:/ws/install/my_mppi_controller/share/my_mppi_controller/config:ro
       - ./src/speed_zone_publisher/config:/ws/install/speed_zone_publisher/share/speed_zone_publisher/config:ro
 

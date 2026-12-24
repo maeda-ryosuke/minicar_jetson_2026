@@ -406,7 +406,8 @@ class SpeedController:
     === 安全側の設計 ===
 
       - 出力は [min(u_min, u_ff), u_max]。PI でブレーキ・後退は出さない
-        (後退は従来どおり後退シーケンス経由のオープンループ)
+        (後退は従来どおり後退シーケンス経由のオープンループ。
+         減速時のブレーキは別クラスの CmdDropBrake が受け持つ)
       - 積分項は [i_min, i_max] で頭打ち。/odom が壊れて 0 を返し続けても、
         出力は u_ff + kp*v_cmd + i_max までしか上がらない
       - 出力が上限 (または 0) に張り付いている間は、その向きへ積分しない
@@ -456,6 +457,14 @@ class SpeedController:
         self._v_prev = None
         self._dv = 0.0
 
+    def hold(self) -> None:
+        """PI を使わない周期 (ブレーキ中)。積分は残し、微分の状態だけ捨てる。
+
+        微分の状態を残すと、再開した周期にブレーキ中の速度変化をまとめて微分して跳ねる。
+        """
+        self._v_prev = None
+        self._dv = 0.0
+
     def update(self, v_cmd: float, v_meas: float, u_ff: float,
                dt: float) -> SpeedOutput:
         """1 周期進める。入力が非有限なら積分を捨てて u_ff だけを返す。"""
@@ -484,3 +493,100 @@ class SpeedController:
         self.u_i = u_i
         u = float(np.clip(u_raw, u_lo, self.u_max))
         return SpeedOutput(u=u, u_ff=u_ff, u_p=u_p, u_i=u_i, error=e, u_d=u_d)
+
+
+# ======================================================================
+# 減速ブレーキ (speed_brake: true のときだけ)
+# ======================================================================
+
+class CmdDropBrake:
+    """cmd_vel の速度が下がっている間だけ、固定の強さで ESC のブレーキを出す。
+
+        直近 hold 秒以内に v_cmd が dv_min 以上下がった
+          かつ 実測 v_meas > v_cmd + margin               -> u = -u_brake
+        それ以外                                         -> None (通常の前進出力)
+
+    **かけるきっかけは cmd の下がりだけ。** 2026-12-08 に入れた実測ベースのブレーキ
+    (実速度が指令より速すぎたらかける) は、速度 PI の追い越しにも反応して
+    「追い越す -> ブレーキ -> 積分を捨てて遅くなる -> 押し上げてまた追い越す」を
+    繰り返した。エリアごとに速度一定 (my_mppi の fixed_topic) の走らせ方では、
+    減速が要るのはエリアの境目で cmd が下がるときだけなので、そこだけでかける。
+
+    実測は「やめる」条件にだけ使う。cmd の下り坂の途中で実速度が cmd + margin を
+    下回ったらブレーキをやめて速度 PI に戻す (落ちすぎたまま固定の強さでかけ続けない)。
+    実測が無い (/odom 途絶、NaN) ときはかけない (惰性で落とす従来の動き)。
+
+    === my_mppi の decel_max と組で決める ===
+
+    fixed_topic の cmd は、境目で段差にならず decel_max [m/s^2] で下がる。
+    ブレーキがかかるのはその下り坂 (「下げる幅 / decel_max」秒) の間だけで、
+    強さ u_brake は「惰性 + ブレーキ」の減速度が decel_max と合うように選ぶ。
+    decel_max が惰性の値 (0.5) なら u_brake は弱めでよい。強すぎて実速度が先に
+    落ちても、cmd + margin を下回った時点でやめて PI に戻る。
+
+    === hold ===
+
+    ドライバ (50Hz) は MPPI (30Hz 前後) より速く回るので、cmd が変わらない周期が
+    混じる。下がりを見てから hold 秒はかけ続けて、ブレーキが周期ごとに途切れない
+    ようにする。
+
+    === 後退に入らないための条件 (ESC はダブルタップ式) ===
+
+    前進中の 1 回目の後退信号はブレーキ、中立を挟んだ 2 回目は後退。よって
+      - v_cmd < v_min ではかけない (止まり際。このあと停止で中立が出る)
+      - 中立を出したら、前進を 1 周期出すまでかけない (ノードが neutral_seen() を呼ぶ)
+      - ブレーキを抜けたら中立を挟まずに前進出力へ戻る (ノード側)
+    """
+
+    def __init__(self, u_brake: float, v_min: float, dv_min: float, hold: float,
+                 margin: float = 0.05):
+        if not (0.0 < u_brake <= 1.0):
+            raise ValueError(f"brake_u は (0, 1] であること: {u_brake}")
+        if v_min < 0.0 or dv_min <= 0.0 or hold <= 0.0:
+            raise ValueError(
+                f"brake_v_min >= 0, brake_dv_min > 0, brake_hold > 0 であること: "
+                f"{v_min}, {dv_min}, {hold}")
+        if margin < 0.0:
+            raise ValueError(f"brake_margin は 0 以上であること: {margin}")
+        self.margin = float(margin)
+        self.u_brake, self.v_min = float(u_brake), float(v_min)
+        self.dv_min, self.hold = float(dv_min), float(hold)
+        self._v_prev = None        # 直前の v_cmd
+        self._since_drop = math.inf  # 最後に下がりを見てからの秒数
+        self._forward_ok = False   # 中立のあと前進を出したか
+
+    def neutral_seen(self) -> None:
+        """中立を出した。次は前進を出すまでブレーキしない。"""
+        self._v_prev = None
+        self._since_drop = math.inf
+        self._forward_ok = False
+
+    @property
+    def active(self) -> bool:
+        return self._since_drop < self.hold
+
+    def update(self, v_cmd: float, dt: float,
+               v_meas: float | None = None) -> float | None:
+        """1 周期進める (前進指令のときだけ呼ぶ)。ブレーキ中は負の u、それ以外は None。
+
+        v_meas が None なら実測を見ない (純粋なオープンループ)。NaN は「実測が無い」で、
+        かけない。
+        """
+        if not (math.isfinite(v_cmd) and math.isfinite(dt)) or dt <= 0.0:
+            self.neutral_seen()
+            return None
+        self._since_drop += dt
+        if self._v_prev is not None and self._v_prev - v_cmd >= self.dv_min:
+            self._since_drop = 0.0
+        # dv_min 未満の小さな下がりは溜めずに捨てる (v_prev を毎周期更新)。
+        # fixed_topic の cmd は 1 周期で decel_max / 30Hz (1.5 なら 0.05 m/s) 下がる。
+        self._v_prev = v_cmd
+        if not self._forward_ok:
+            self._forward_ok = True   # この周期は前進を出させる
+            self._since_drop = math.inf
+            return None
+        if v_cmd < self.v_min or not self.active:
+            return None
+        if v_meas is not None and not (v_meas > v_cmd + self.margin):
+            return None   # もう cmd まで落ちた (か実測が無い)。PI に任せる
+        return -self.u_brake
